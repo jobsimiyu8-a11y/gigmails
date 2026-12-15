@@ -1,0 +1,6 @@
+{
+  "name": "GM Gigmails",
+  "description": "GM Gigmails is a Gmail-style text-only gig inbox: browse, star, snooze, apply for and schedule short-term jobs in 77 categories, compose gigs, and track wallet, calendar and applications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
