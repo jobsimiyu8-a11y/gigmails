@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "gm-gigmails",
-  "main": "worker/index.ts",
+  "name": "gigmails",
+  "main": "cloudflare/worker.ts",
   "compatibility_date": "2026-12-10",
   "compatibility_flags": [
     "nodejs_compat"
@@ -11,6 +11,7 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
     "run_worker_first": [
+      "/api",
       "/api/*"
     ]
   },
@@ -18,7 +19,7 @@
     "bindings": [
       {
         "name": "GIGMAILS_DO",
-        "class_name": "GigMailsDO"
+        "class_name": "GigmailsDO"
       }
     ]
   },
@@ -26,14 +27,17 @@
     {
       "tag": "v1",
       "new_sqlite_classes": [
-        "GigMailsDO"
+        "GigmailsDO"
       ]
     }
   ],
   "triggers": {
     "crons": [
-      "0 * * * *"
+      "*/5 * * * *"
     ]
+  },
+  "vars": {
+    "GEMINI_MODEL": "gemini-2.5-flash"
   },
   "observability": {
     "enabled": true

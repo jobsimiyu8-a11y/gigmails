@@ -12,5 +12,5 @@ data/
 *.db-shm
 .wrangler/
 .dev.vars
+!.dev.vars.example
 migration-dump.sql
-

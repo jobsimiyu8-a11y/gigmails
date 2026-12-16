@@ -1,12 +1,17 @@
-import crypto from "node:crypto";
 import {
   ADM,
   RETENTION_MS,
   SPAM_RETENTION_MS,
-  TODAY,
   TRASH_RETENTION_MS,
+  getToday,
   seedGigs,
 } from "../src/shared/gigmailsData.ts";
+
+export interface AppEnv {
+  ADMIN_PASSCODE?: string;
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
+}
 
 export interface SyncRunResult {
   changes: number | bigint;
@@ -22,6 +27,7 @@ export interface SyncStatement {
 export interface SyncDatabaseAdapter {
   exec(sql: string): void;
   prepare(sql: string): SyncStatement;
+  supportsVacuum?: boolean;
 }
 
 let activeDb: SyncDatabaseAdapter | null = null;
@@ -49,6 +55,9 @@ export const db: SyncDatabaseAdapter = {
   prepare(sql: string): SyncStatement {
     return getActiveDb().prepare(sql);
   },
+  get supportsVacuum(): boolean {
+    return Boolean(getActiveDb().supportsVacuum);
+  },
 };
 
 export function runTransaction<T>(fn: () => T): T {
@@ -67,8 +76,156 @@ export function runTransaction<T>(fn: () => T): T {
   }
 }
 
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.trim();
+  if (clean.length === 0 || clean.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(clean)) {
+    return new Uint8Array(0);
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+export function randomHex(byteLen = 16): string {
+  const bytes = new Uint8Array(byteLen);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+export async function constantTimeEqual(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  const ba = new Uint8Array(ha);
+  const bb = new Uint8Array(hb);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < ba.length; i++) {
+    diff |= ba[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
+const PBKDF2_ITERATIONS = 100_000;
+
+async function derivePbkdf2(
+  password: string,
+  saltHex: string,
+  iterations: number
+): Promise<Uint8Array> {
+  const enc = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      hash: "SHA-256",
+      salt: enc.encode(saltHex),
+      iterations,
+    },
+    keyMaterial,
+    256
+  );
+  return new Uint8Array(bits);
+}
+
+export async function hashPassword(password: string, saltHex: string): Promise<string> {
+  const derived = await derivePbkdf2(password, saltHex, PBKDF2_ITERATIONS);
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${saltHex}$${bytesToHex(derived)}`;
+}
+
+export async function verifyPassword(
+  password: string,
+  salt: string,
+  storedHash: string
+): Promise<{ valid: boolean; needsRehash: boolean }> {
+  if (!storedHash) {
+    return { valid: false, needsRehash: false };
+  }
+
+  if (storedHash.startsWith("pbkdf2$")) {
+    const parts = storedHash.split("$");
+    if (parts.length !== 4) return { valid: false, needsRehash: false };
+    const iterations = Number(parts[1]);
+    const embeddedSalt = parts[2];
+    const expectedHex = parts[3];
+    if (!Number.isFinite(iterations) || iterations < 10_000 || !embeddedSalt || !expectedHex) {
+      return { valid: false, needsRehash: false };
+    }
+    const derived = await derivePbkdf2(password, embeddedSalt, iterations);
+    const expectedBytes = hexToBytes(expectedHex);
+    const valid =
+      derived.length > 0 &&
+      derived.length === expectedBytes.length &&
+      constantTimeEqualBytes(derived, expectedBytes);
+    return { valid, needsRehash: false };
+  }
+
+  // Legacy Node scrypt hash fallback for existing preview SQLite databases
+  try {
+    const nodeCrypto = await import("node:crypto");
+    const derived = nodeCrypto.scryptSync(password, salt, 32);
+    const expectedBytes = hexToBytes(storedHash);
+    const derivedBytes = new Uint8Array(derived);
+    const valid =
+      expectedBytes.length > 0 &&
+      derivedBytes.length === expectedBytes.length &&
+      constantTimeEqualBytes(derivedBytes, expectedBytes);
+    return { valid, needsRehash: valid };
+  } catch {
+    return { valid: false, needsRehash: false };
+  }
+}
+
+export async function hashToken(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(token)
+  );
+  return bytesToHex(new Uint8Array(digest));
+}
+
+export function deleteGigCascade(gigId: string): boolean {
+  db.prepare("DELETE FROM user_gig_flags WHERE gig_id = ?").run(gigId);
+  db.prepare("DELETE FROM applications WHERE gig_id = ?").run(gigId);
+  db.prepare("DELETE FROM messages WHERE gig_id = ?").run(gigId);
+  db.prepare("DELETE FROM gig_translations WHERE gig_id = ?").run(gigId);
+  const deleted = db.prepare("DELETE FROM gigs WHERE id = ? RETURNING id").all(gigId);
+  return deleted.length > 0;
+}
+
 export function initSchema(): void {
-  db.exec("PRAGMA foreign_keys = ON;");
+  try {
+    db.exec("PRAGMA foreign_keys = ON;");
+  } catch {
+    // Cloudflare Durable Object storage may ignore PRAGMA inside active/implicit transactions
+  }
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       email TEXT PRIMARY KEY,
@@ -139,10 +296,6 @@ export function initSchema(): void {
       spam_at INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL
     );
-
-    CREATE INDEX IF NOT EXISTS idx_gigs_created_at ON gigs(created_at);
-    CREATE INDEX IF NOT EXISTS idx_gigs_work_date ON gigs(work_date);
-    CREATE INDEX IF NOT EXISTS idx_gigs_cat ON gigs(cat);
 
     CREATE TABLE IF NOT EXISTS user_gig_flags (
       user_email TEXT NOT NULL,
@@ -280,81 +433,92 @@ export function initSchema(): void {
       count INTEGER NOT NULL,
       reset_at INTEGER NOT NULL
     );
+
+    CREATE INDEX IF NOT EXISTS idx_gigs_created_at ON gigs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_gigs_work_date ON gigs(work_date);
+    CREATE INDEX IF NOT EXISTS idx_gigs_cat ON gigs(cat);
+    CREATE INDEX IF NOT EXISTS idx_gigs_owner_email ON gigs(owner_email);
+    CREATE INDEX IF NOT EXISTS idx_gigs_status_spam ON gigs(publish_status, spam_routed, removed_by_admin);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user_email ON sessions(user_email);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_flags_user_email ON user_gig_flags(user_email);
+    CREATE INDEX IF NOT EXISTS idx_flags_snooze ON user_gig_flags(snoozed_until);
+    CREATE INDEX IF NOT EXISTS idx_apps_user_email ON applications(user_email);
+    CREATE INDEX IF NOT EXISTS idx_apps_gig_id ON applications(gig_id);
+    CREATE INDEX IF NOT EXISTS idx_msgs_gig_created ON messages(gig_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_msgs_recipient ON messages(recipient_email);
+    CREATE INDEX IF NOT EXISTS idx_notifs_to_created ON notifications(to_email, created_at);
+    CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_email, created_at);
+    CREATE INDEX IF NOT EXISTS idx_payments_code ON payments(code);
   `);
 
-  // Safe idempotent column migrations for existing databases
-  const alterStmts = [
-    "ALTER TABLE gigs ADD COLUMN recipient_email TEXT NOT NULL DEFAULT 'gigmails@gigmails.com'",
-    "ALTER TABLE gigs ADD COLUMN scheduled_at INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE gigs ADD COLUMN publish_status TEXT NOT NULL DEFAULT 'published'",
-    "ALTER TABLE gigs ADD COLUMN spam_routed INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE messages ADD COLUMN recipient_email TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE users ADD COLUMN alert_prefs_json TEXT NOT NULL DEFAULT '{\"matchEmail\":true,\"statusEmail\":true,\"categories\":[],\"minPay\":0}'",
-    "ALTER TABLE notifications ADD COLUMN category TEXT NOT NULL DEFAULT 'system'",
-    "ALTER TABLE notifications ADD COLUMN subject TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE notifications ADD COLUMN gig_id TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE notifications ADD COLUMN sender_email TEXT NOT NULL DEFAULT 'alerts@gigmails.com'",
-    "ALTER TABLE users ADD COLUMN sub_until INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE gigs ADD COLUMN spam_at INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE user_gig_flags ADD COLUMN spam_at INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE payments ADD COLUMN plan_type TEXT NOT NULL DEFAULT 'worker'",
-    "ALTER TABLE payments ADD COLUMN amount INTEGER NOT NULL DEFAULT 10",
-    "ALTER TABLE payments ADD COLUMN billing_cycle TEXT NOT NULL DEFAULT '12h'",
-  ];
-  for (const sql of alterStmts) {
-    try {
-      db.exec(sql);
-    } catch {
-      // Column already exists
+  const schemaVer = db
+    .prepare("SELECT value FROM system_settings WHERE key = 'schema_version'")
+    .get() as { value: string } | undefined;
+
+  if (schemaVer?.value !== "2") {
+    const alterStmts = [
+      "ALTER TABLE gigs ADD COLUMN recipient_email TEXT NOT NULL DEFAULT 'gigmails@gigmails.com'",
+      "ALTER TABLE gigs ADD COLUMN scheduled_at INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE gigs ADD COLUMN publish_status TEXT NOT NULL DEFAULT 'published'",
+      "ALTER TABLE gigs ADD COLUMN spam_routed INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE messages ADD COLUMN recipient_email TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE users ADD COLUMN alert_prefs_json TEXT NOT NULL DEFAULT '{\"matchEmail\":true,\"statusEmail\":true,\"categories\":[],\"minPay\":0}'",
+      "ALTER TABLE notifications ADD COLUMN category TEXT NOT NULL DEFAULT 'system'",
+      "ALTER TABLE notifications ADD COLUMN subject TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE notifications ADD COLUMN gig_id TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE notifications ADD COLUMN sender_email TEXT NOT NULL DEFAULT 'alerts@gigmails.com'",
+      "ALTER TABLE users ADD COLUMN sub_until INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE gigs ADD COLUMN spam_at INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE user_gig_flags ADD COLUMN spam_at INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE payments ADD COLUMN plan_type TEXT NOT NULL DEFAULT 'worker'",
+      "ALTER TABLE payments ADD COLUMN amount INTEGER NOT NULL DEFAULT 10",
+      "ALTER TABLE payments ADD COLUMN billing_cycle TEXT NOT NULL DEFAULT '12h'",
+    ];
+    for (const sql of alterStmts) {
+      try {
+        db.exec(sql);
+      } catch {
+        // Column already exists
+      }
     }
+
+    db.prepare(
+      `UPDATE users SET sub_plan = 'Worker' WHERE sub_plan IN ('Free', 'Premium worker', 'Employer', '')`
+    ).run();
+    db.prepare(
+      `UPDATE gigs SET spam_at = created_at WHERE spam_routed = 1 AND spam_at = 0`
+    ).run();
+    db.prepare(
+      `UPDATE user_gig_flags SET spam_at = ? WHERE in_spam = 1 AND spam_at = 0`
+    ).run(Date.now());
+
+    db.prepare(
+      `INSERT INTO system_settings (key, value) VALUES ('schema_version', '2')
+       ON CONFLICT(key) DO UPDATE SET value = '2'`
+    ).run();
   }
-  // Migrate legacy Free / Premium worker / Employer plan labels to Worker
-  db.prepare(
-    `UPDATE users SET sub_plan = 'Worker' WHERE sub_plan IN ('Free', 'Premium worker', 'Employer', '')`
-  ).run();
-  db.prepare(
-    `UPDATE gigs SET spam_at = created_at WHERE spam_routed = 1 AND spam_at = 0`
-  ).run();
-  db.prepare(
-    `UPDATE user_gig_flags SET spam_at = ? WHERE in_spam = 1 AND spam_at = 0`
-  ).run(Date.now());
 }
 
-export function hashPassword(password: string, salt: string): string {
-  return crypto.scryptSync(password, salt, 32).toString("hex");
-}
-
-export function verifyPassword(password: string, salt: string, expectedHex: string): boolean {
-  const derived = crypto.scryptSync(password, salt, 32);
-  const expected = Buffer.from(expectedHex, "hex");
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
-}
-
-export function hashToken(token: string): string {
-  return crypto.createHash("sha256").update(token).digest("hex");
-}
-
-export function seedInitialData(): void {
+export async function seedInitialData(getEnv?: () => AppEnv): Promise<void> {
   const now = Date.now();
-  // Ensure system user for sample gigs exists
+  const today = getToday(now);
   const sysEmail = "system@gigmails.com";
   const sysUser = db.prepare("SELECT email FROM users WHERE email = ?").get(sysEmail);
   if (!sysUser) {
-    const salt = crypto.randomBytes(16).toString("hex");
-    const lockedHash = hashPassword(crypto.randomBytes(32).toString("hex"), salt);
+    const salt = randomHex(16);
+    const lockedHash = await hashPassword(randomHex(32), salt);
     db.prepare(
       "INSERT INTO users (email, name, gender, salt, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)"
     ).run(sysEmail, "Gigmails Samples", "", salt, lockedHash, now);
   }
 
-  // Ensure admin user record exists (if ADMIN_PASSCODE is set in env, keep synced; otherwise allow first-run claim)
   const adminRow = db.prepare("SELECT email FROM users WHERE email = ?").get(ADM);
   if (!adminRow) {
-    const envPass = process.env.ADMIN_PASSCODE?.trim();
-    const salt = crypto.randomBytes(16).toString("hex");
-    const pwdHash = envPass ? hashPassword(envPass, salt) : "";
+    const envPass = getEnv?.().ADMIN_PASSCODE?.trim();
+    const salt = randomHex(16);
+    const pwdHash = envPass ? await hashPassword(envPass, salt) : "";
     db.prepare(
       "INSERT INTO users (email, name, gender, salt, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)"
     ).run(ADM, "Admin", "", salt, pwdHash, now);
@@ -411,7 +575,6 @@ export function seedInitialData(): void {
     });
   }
 
-  // Idempotently seed non-gig spam samples once (globally cleaned up after 3 hours)
   const spamSeeded = db
     .prepare("SELECT value FROM system_settings WHERE key = 'spam_samples_seeded'")
     .get();
@@ -430,8 +593,8 @@ export function seedInitialData(): void {
       "Promo Digest",
       "Win a free smartphone giveaway — click to claim your prize!",
       "Promotional newsletter unrelated to gigs or jobs. Automatically routed to Spam.",
-      TODAY,
-      TODAY,
+      today,
+      today,
       "This message was not gig or job related and was routed automatically to Spam.",
       "Non-gig content stays out of the Gigmails Inbox.",
       now,
@@ -443,8 +606,8 @@ export function seedInitialData(): void {
       "Social Chatter Weekly",
       "Weekend gossip digest and crypto giveaway updates",
       "Off-topic non-gig message filtered out of Gigmails Inbox.",
-      TODAY,
-      TODAY,
+      today,
+      today,
       "Gigmails is strictly for gigs and jobs. Unrelated messages go straight to Spam.",
       "Spam messages are cleaned globally within 3 hours.",
       now,
@@ -488,18 +651,18 @@ export function processScheduledAndSnoozed(): { delivered: number; unsnoozed: nu
     });
   }
 
-  // Wake up expired snoozed items back into Inbox as unread (Gmail unsnooze mechanic)
-  const unsnoozeRes = db
+  const unsnoozedRows = db
     .prepare(
       `UPDATE user_gig_flags
        SET snoozed_until = 0, is_read = 0
-       WHERE snoozed_until > 0 AND snoozed_until <= ?`
+       WHERE snoozed_until > 0 AND snoozed_until <= ?
+       RETURNING 1`
     )
-    .run(now);
+    .all(now);
 
   return {
     delivered: dueScheduled.length,
-    unsnoozed: Number(unsnoozeRes.changes),
+    unsnoozed: unsnoozedRows.length,
   };
 }
 
@@ -518,15 +681,15 @@ export interface PurgeSummary {
 let lastPurgeAt = 0;
 
 /**
- * Global storage enforcement for Cloudflare Free Tier (D1/SQLite):
+ * Global storage enforcement for Cloudflare Free Tier (DO SQLite / Node SQLite):
  * 1. Globally removes Spam messages within 3 hours.
  * 2. Hard-deletes Inbox, Outbox, Drafts, Trash, Messages, Applications, and Notifications after 45 days.
- * 3. Vacuums SQLite whenever records are deleted to reclaim disk space.
+ * 3. Vacuums SQLite on Node when records are deleted to reclaim disk space (skipped on DO SQLite).
  */
 export function purgeExpiredGigs(force = false): PurgeSummary {
   const now = Date.now();
   if (!force && now - lastPurgeAt < 60_000) {
-    const cutoffDate = new Date(now - RETENTION_MS).toISOString().slice(0, 10);
+    const cutoffDate = getToday(now - RETENTION_MS);
     return {
       purgedGigs: 0,
       purgedSpam: 0,
@@ -541,86 +704,116 @@ export function purgeExpiredGigs(force = false): PurgeSummary {
   }
   lastPurgeAt = now;
 
-  const spamCutoffMs = now - SPAM_RETENTION_MS; // 3 hours ago
-  const cutoffMs = now - RETENTION_MS; // 45 days ago
-  const cutoffDate = new Date(cutoffMs).toISOString().slice(0, 10);
-  const trashCutoffMs = now - TRASH_RETENTION_MS; // 45 days ago
+  const spamCutoffMs = now - SPAM_RETENTION_MS;
+  const cutoffMs = now - RETENTION_MS;
+  const cutoffDate = getToday(cutoffMs);
+  const trashCutoffMs = now - TRASH_RETENTION_MS;
 
-  // 1. Global 3-hour spam cleanup
-  const delSpamGigs = db
-    .prepare(
-      `DELETE FROM gigs WHERE spam_routed = 1 AND COALESCE(NULLIF(spam_at, 0), created_at) <= ?`
-    )
-    .run(spamCutoffMs);
-  const delSpamFlags = db
+  // 1. Global 3-hour spam cleanup (explicitly remove child rows first for DO safety)
+  const spamGigWhere = `spam_routed = 1 AND COALESCE(NULLIF(spam_at, 0), created_at) <= ?`;
+  db.prepare(
+    `DELETE FROM user_gig_flags WHERE gig_id IN (SELECT id FROM gigs WHERE ${spamGigWhere})`
+  ).run(spamCutoffMs);
+  db.prepare(
+    `DELETE FROM applications WHERE gig_id IN (SELECT id FROM gigs WHERE ${spamGigWhere})`
+  ).run(spamCutoffMs);
+  db.prepare(
+    `DELETE FROM messages WHERE gig_id IN (SELECT id FROM gigs WHERE ${spamGigWhere})`
+  ).run(spamCutoffMs);
+  db.prepare(
+    `DELETE FROM gig_translations WHERE gig_id IN (SELECT id FROM gigs WHERE ${spamGigWhere})`
+  ).run(spamCutoffMs);
+  const delSpamGigRows = db
+    .prepare(`DELETE FROM gigs WHERE ${spamGigWhere} RETURNING 1`)
+    .all(spamCutoffMs);
+
+  const delSpamFlagRows = db
     .prepare(
       `UPDATE user_gig_flags SET in_spam = 0, spam_at = 0, in_trash = 2
-       WHERE in_spam = 1 AND spam_at > 0 AND spam_at <= ?`
+       WHERE in_spam = 1 AND spam_at > 0 AND spam_at <= ?
+       RETURNING 1`
     )
-    .run(spamCutoffMs);
-  const purgedSpam = Number(delSpamGigs.changes) + Number(delSpamFlags.changes);
+    .all(spamCutoffMs);
+  const purgedSpam = delSpamGigRows.length + delSpamFlagRows.length;
 
   // 2. 45-day cleanup across Inbox, Outbox, Drafts, Trash, Messages, Applications & Notifications
-  const delGigs = db
+  const expGigWhere = `created_at <= ? OR (is_sample = 0 AND work_date <= ?)`;
+  db.prepare(
+    `DELETE FROM user_gig_flags WHERE gig_id IN (SELECT id FROM gigs WHERE ${expGigWhere})`
+  ).run(cutoffMs, cutoffDate);
+  db.prepare(
+    `DELETE FROM applications WHERE gig_id IN (SELECT id FROM gigs WHERE ${expGigWhere})`
+  ).run(cutoffMs, cutoffDate);
+  db.prepare(
+    `DELETE FROM messages WHERE gig_id IN (SELECT id FROM gigs WHERE ${expGigWhere})`
+  ).run(cutoffMs, cutoffDate);
+  db.prepare(
+    `DELETE FROM gig_translations WHERE gig_id IN (SELECT id FROM gigs WHERE ${expGigWhere})`
+  ).run(cutoffMs, cutoffDate);
+  const delGigRows = db
+    .prepare(`DELETE FROM gigs WHERE ${expGigWhere} RETURNING 1`)
+    .all(cutoffMs, cutoffDate);
+
+  const delDraftRows = db
+    .prepare(`DELETE FROM drafts WHERE updated_at <= ? RETURNING 1`)
+    .all(cutoffMs);
+
+  const delMessageRows = db
+    .prepare(`DELETE FROM messages WHERE created_at <= ? RETURNING 1`)
+    .all(cutoffMs);
+
+  const delAppRows = db
+    .prepare(`DELETE FROM applications WHERE updated_at <= ? AND created_at <= ? RETURNING 1`)
+    .all(cutoffMs, cutoffMs);
+
+  const delTrashRows = db
     .prepare(
-      `DELETE FROM gigs WHERE created_at <= ? OR (is_sample = 0 AND work_date <= ?)`
+      `DELETE FROM user_gig_flags WHERE in_trash = 1 AND trashed_at > 0 AND trashed_at <= ? RETURNING 1`
     )
-    .run(cutoffMs, cutoffDate);
+    .all(trashCutoffMs);
 
-  const delDrafts = db
-    .prepare(`DELETE FROM drafts WHERE updated_at <= ?`)
-    .run(cutoffMs);
+  const delNotifRows = db
+    .prepare(`DELETE FROM notifications WHERE created_at <= ? RETURNING 1`)
+    .all(cutoffMs);
 
-  const delMessages = db
-    .prepare(`DELETE FROM messages WHERE created_at <= ?`)
-    .run(cutoffMs);
+  const delSessionRows = db
+    .prepare(`DELETE FROM sessions WHERE expires_at <= ? RETURNING 1`)
+    .all(now);
 
-  const delApps = db
-    .prepare(`DELETE FROM applications WHERE updated_at <= ? AND created_at <= ?`)
-    .run(cutoffMs, cutoffMs);
-
-  const delTrash = db
-    .prepare(
-      `DELETE FROM user_gig_flags WHERE in_trash = 1 AND trashed_at > 0 AND trashed_at <= ?`
-    )
-    .run(trashCutoffMs);
-
-  const delNotifs = db
-    .prepare(`DELETE FROM notifications WHERE created_at <= ?`)
-    .run(cutoffMs);
-
-  const delSessions = db
-    .prepare(`DELETE FROM sessions WHERE expires_at <= ?`)
-    .run(now);
+  const purgedGigs = delGigRows.length;
+  const purgedDrafts = delDraftRows.length;
+  const purgedMessages = delMessageRows.length;
+  const purgedApps = delAppRows.length;
+  const purgedTrashFlags = delTrashRows.length;
+  const purgedNotifications = delNotifRows.length;
+  const purgedSessions = delSessionRows.length;
 
   const totalRemoved =
     purgedSpam +
-    Number(delGigs.changes) +
-    Number(delDrafts.changes) +
-    Number(delMessages.changes) +
-    Number(delApps.changes) +
-    Number(delTrash.changes) +
-    Number(delNotifs.changes) +
-    Number(delSessions.changes);
+    purgedGigs +
+    purgedDrafts +
+    purgedMessages +
+    purgedApps +
+    purgedTrashFlags +
+    purgedNotifications +
+    purgedSessions;
 
-  // Physically reclaim database storage space when records were deleted
-  if (totalRemoved > 0) {
+  if (totalRemoved > 0 && getActiveDb().supportsVacuum) {
     db.exec("VACUUM;");
   }
 
   const summary: PurgeSummary = {
-    purgedGigs: Number(delGigs.changes),
+    purgedGigs,
     purgedSpam,
-    purgedDrafts: Number(delDrafts.changes),
-    purgedMessages: Number(delMessages.changes),
-    purgedTrashFlags: Number(delTrash.changes),
-    purgedNotifications: Number(delNotifs.changes),
-    purgedSessions: Number(delSessions.changes),
+    purgedDrafts,
+    purgedMessages,
+    purgedTrashFlags,
+    purgedNotifications,
+    purgedSessions,
     cutoffDate,
     ranAt: now,
   };
 
-  // Persist last cleanup metadata
   db.prepare(
     `INSERT INTO system_settings (key, value) VALUES ('last_purge_stats', ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value`
@@ -628,7 +821,7 @@ export function purgeExpiredGigs(force = false): PurgeSummary {
 
   if (totalRemoved > 0) {
     console.log(
-      `[GigMails Cleanup] Spam(3h): ${purgedSpam}, Gigs(45d): ${delGigs.changes}, Drafts: ${delDrafts.changes}, Msgs: ${delMessages.changes}, Trash: ${delTrash.changes}`
+      `[GigMails Cleanup] Spam(3h): ${purgedSpam}, Gigs(45d): ${purgedGigs}, Drafts: ${purgedDrafts}, Msgs: ${purgedMessages}, Trash: ${purgedTrashFlags}`
     );
   }
 

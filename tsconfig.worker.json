@@ -18,7 +18,7 @@
     "node_modules/@cloudflare/workers-types/index.d.ts"
   ],
   "include": [
-    "worker/**/*.ts",
+    "cloudflare/**/*.ts",
     "server/db.ts",
     "server/app.ts",
     "src/shared/**/*.ts"

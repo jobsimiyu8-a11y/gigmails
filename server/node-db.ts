@@ -15,6 +15,7 @@ nodeSqlite.exec("PRAGMA journal_mode = WAL;");
 nodeSqlite.exec("PRAGMA foreign_keys = ON;");
 
 const adapter: SyncDatabaseAdapter = {
+  supportsVacuum: true,
   exec(sql: string) {
     nodeSqlite.exec(sql);
   },

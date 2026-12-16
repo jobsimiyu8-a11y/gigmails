@@ -1,4 +1,34 @@
-export const TODAY = "2026-12-13";
+export function getToday(now = Date.now()): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Africa/Nairobi",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date(now));
+    const y = parts.find((p) => p.type === "year")?.value;
+    const m = parts.find((p) => p.type === "month")?.value;
+    const d = parts.find((p) => p.type === "day")?.value;
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch {
+    // Fallback to UTC+3 offset if Intl timeZone is unavailable
+  }
+  return new Date(now + 3 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+export function formatNairobiTime(ts: number): string {
+  try {
+    return new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Africa/Nairobi",
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(new Date(ts));
+  } catch {
+    return new Date(ts + 3 * 3600 * 1000).toISOString().replace("T", " ").slice(0, 16) + " EAT";
+  }
+}
+
+export const TODAY = getToday();
 export const ADM = "jobsimiyu8@gmail.com";
 export const DOM = "@gigmails.com";
 export const GIGMAILS_INBOX = "gigmails@gigmails.com";
