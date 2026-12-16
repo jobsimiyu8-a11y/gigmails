@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   CAT2,
   CATS,
@@ -99,14 +99,17 @@ export const Panels: React.FC<PanelsProps> = ({
   const [selectedPlan, setSelectedPlan] = useState<PlanTypeId>(
     panel === "sub" ? "business_monthly" : "worker"
   );
+  const explicitPlanRef = useRef(false);
   const [payPhone, setPayPhone] = useState("");
   const [payCode, setPayCode] = useState("");
 
   useEffect(() => {
-    if (panel === "sub") {
-      setSelectedPlan("business_monthly");
-    } else if (panel === "pay") {
-      setSelectedPlan("worker");
+    if (panel === "pay") {
+      if (explicitPlanRef.current) {
+        explicitPlanRef.current = false;
+      } else {
+        setSelectedPlan("worker");
+      }
     }
   }, [panel]);
 
@@ -540,7 +543,7 @@ export const Panels: React.FC<PanelsProps> = ({
           <h2>
             {panel === "sub"
               ? "👑 Go Premium · Plans & Business Adverts"
-              : "🔓 Worker & Business Plans · M-Pesa"}
+              : "🔓 Pay via M-Pesa · Worker & Business Plans"}
           </h2>
           <p style={{ color: "var(--mu)", marginTop: 0 }}>
             Gigmails has two plans: the general <b>Worker Plan</b> (KSh 10 for 12
@@ -550,131 +553,170 @@ export const Panels: React.FC<PanelsProps> = ({
             require <b>Admin authentication &amp; approval</b> before activation.
           </p>
 
-          <div className="grid">
-            <div className="card">
-              <b>🧰 Worker Plan</b>
-              <div>
-                Status:{" "}
-                {paid ? (
-                  <span className="st green">
-                    ● ACTIVE{" "}
-                    {user.admin
-                      ? "(admin)"
-                      : `until ${new Date(accUntil).toLocaleString()}`}
-                  </span>
-                ) : (
-                  <span className="st grey">● STANDARD (10 bob to reply)</span>
-                )}
-              </div>
-              <small style={{ color: "var(--mu)" }}>
-                General plan: KSh 10 unlocks tasker replies &amp; contacts for 12h
-                (or KSh 3,650/yr).
-              </small>
-            </div>
-            <div className="card">
-              <b>📢 Business Plan (Go Premium)</b>
-              <div>
-                Status:{" "}
-                {businessActive ? (
-                  <span className="st green">
-                    ● ACTIVE{" "}
-                    {user.admin
-                      ? "(admin)"
-                      : subUntil > 0
-                      ? `until ${new Date(subUntil).toLocaleString()}`
-                      : `(${subPlan})`}
-                  </span>
-                ) : (
-                  <span className="st grey">● NOT ACTIVE</span>
-                )}
-              </div>
-              <small style={{ color: "var(--mu)" }}>
-                KSh 299/month (or KSh 3,588/yr) unlocks posting general adverts
-                as mails publicly across categories.
-              </small>
-              {businessActive && (
-                <div style={{ marginTop: "8px" }}>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => onOpenComposePrefill({ kind: "advert" })}
-                  >
-                    📢 Post General Advert Mail
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-
-          <h3>Choose plan &amp; billing cycle</h3>
-          <div className="grid">
-            {planList.map((pl) => {
-              const isSelected = selectedPlan === pl.id;
-              return (
-                <div
-                  key={pl.id}
-                  className="card"
-                  style={
-                    isSelected
-                      ? { borderColor: "var(--g)", borderWidth: "2px" }
-                      : undefined
-                  }
-                >
-                  <b>{pl.title}</b>
-                  <div className="pay">KSh {pl.amount.toLocaleString()}</div>
-                  <div style={{ fontSize: "12px", fontWeight: 600, marginBottom: "4px" }}>
-                    Cycle: {pl.cycleLabel}
+          {panel === "sub" ? (
+            <>
+              <div className="grid">
+                <div className="card">
+                  <b>🧰 Worker Plan</b>
+                  <div>
+                    Status:{" "}
+                    {paid ? (
+                      <span className="st green">
+                        ● ACTIVE{" "}
+                        {user.admin
+                          ? "(admin)"
+                          : `until ${new Date(accUntil).toLocaleString()}`}
+                      </span>
+                    ) : (
+                      <span className="st grey">● STANDARD (10 bob to reply)</span>
+                    )}
                   </div>
-                  <small style={{ color: "var(--mu)", display: "block", marginBottom: "8px" }}>
-                    {pl.desc}
+                  <small style={{ color: "var(--mu)" }}>
+                    General plan: KSh 10 unlocks tasker replies &amp; contacts for
+                    12h (or KSh 3,650/yr).
                   </small>
+                </div>
+                <div className="card">
+                  <b>📢 Business Plan (Go Premium)</b>
+                  <div>
+                    Status:{" "}
+                    {businessActive ? (
+                      <span className="st green">
+                        ● ACTIVE{" "}
+                        {user.admin
+                          ? "(admin)"
+                          : subUntil > 0
+                          ? `until ${new Date(subUntil).toLocaleString()}`
+                          : `(${subPlan})`}
+                      </span>
+                    ) : (
+                      <span className="st grey">● NOT ACTIVE</span>
+                    )}
+                  </div>
+                  <small style={{ color: "var(--mu)" }}>
+                    KSh 299/month (or KSh 3,588/yr) unlocks posting general
+                    adverts as mails publicly across categories.
+                  </small>
+                  {businessActive && (
+                    <div style={{ marginTop: "8px" }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => onOpenComposePrefill({ kind: "advert" })}
+                      >
+                        📢 Post General Advert Mail
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <h3>Choose a plan to proceed to Pay</h3>
+              <div className="grid">
+                {planList.map((pl) => (
+                  <div key={pl.id} className="card">
+                    <b>{pl.title}</b>
+                    <div className="pay">KSh {pl.amount.toLocaleString()}</div>
+                    <div
+                      style={{
+                        fontSize: "12px",
+                        fontWeight: 600,
+                        marginBottom: "4px",
+                      }}
+                    >
+                      Cycle: {pl.cycleLabel}
+                    </div>
+                    <small
+                      style={{
+                        color: "var(--mu)",
+                        display: "block",
+                        marginBottom: "8px",
+                      }}
+                    >
+                      {pl.desc}
+                    </small>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        explicitPlanRef.current = true;
+                        setSelectedPlan(pl.id);
+                        onSelectPanel("pay");
+                      }}
+                    >
+                      Select
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            <>
+              <div
+                style={{
+                  display: "flex",
+                  gap: "6px",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  marginBottom: "10px",
+                }}
+              >
+                <button
+                  type="button"
+                  className="pill"
+                  onClick={() => onSelectPanel("sub")}
+                >
+                  ← View all plans
+                </button>
+                {planList.map((pl) => (
                   <button
+                    key={pl.id}
                     type="button"
-                    className={`btn ${isSelected ? "" : "o"}`}
+                    className={`pill tab ${selectedPlan === pl.id ? "on" : ""}`}
                     onClick={() => setSelectedPlan(pl.id)}
                   >
-                    {isSelected ? "✓ Selected" : `Select (${mon(pl.amount)})`}
+                    {pl.title}
                   </button>
-                </div>
-              );
-            })}
-          </div>
+                ))}
+              </div>
 
-          <div className="card">
-            <b>
-              Pay {mon(chosenPlan.amount)} via M-Pesa · {chosenPlan.title} (
-              {chosenPlan.cycleLabel})
-            </b>
-            <p>
-              Send <b>KSh {chosenPlan.amount.toLocaleString()}</b> to:{" "}
-              <b>{mod.paynum || "(M-Pesa number not configured yet)"}</b>. Then
-              submit your M-Pesa phone and 10-character confirmation code below.
-              An admin will authenticate and approve or decline it to activate
-              your plan.
-            </p>
-            <input
-              id="pp"
-              placeholder="Your M-Pesa phone (07…)"
-              style={IN_STYLE}
-              value={payPhone}
-              onChange={(e) => setPayPhone(e.target.value)}
-            />
-            <input
-              id="pc"
-              placeholder="M-Pesa confirmation code (10 characters)"
-              style={IN_STYLE}
-              value={payCode}
-              onChange={(e) => setPayCode(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn"
-              disabled={busy}
-              onClick={() => void handlePaySubmit(chosenPlan.id)}
-            >
-              Submit {mon(chosenPlan.amount)} payment for Admin authentication
-            </button>
-          </div>
+              <div className="card">
+                <b>
+                  Pay {mon(chosenPlan.amount)} via M-Pesa · {chosenPlan.title} (
+                  {chosenPlan.cycleLabel})
+                </b>
+                <p>
+                  Send <b>KSh {chosenPlan.amount.toLocaleString()}</b> to:{" "}
+                  <b>{mod.paynum || "(M-Pesa number not configured yet)"}</b>.
+                  Then submit your M-Pesa phone and 10-character confirmation
+                  code below. An admin will authenticate and approve or decline
+                  it to activate your plan.
+                </p>
+                <input
+                  id="pp"
+                  placeholder="Your M-Pesa phone (07…)"
+                  style={IN_STYLE}
+                  value={payPhone}
+                  onChange={(e) => setPayPhone(e.target.value)}
+                />
+                <input
+                  id="pc"
+                  placeholder="M-Pesa confirmation code (10 characters)"
+                  style={IN_STYLE}
+                  value={payCode}
+                  onChange={(e) => setPayCode(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => void handlePaySubmit(chosenPlan.id)}
+                >
+                  Submit {mon(chosenPlan.amount)} payment for Admin authentication
+                </button>
+              </div>
+            </>
+          )}
 
           <h3>Your payment &amp; subscription requests</h3>
           {myPays.length

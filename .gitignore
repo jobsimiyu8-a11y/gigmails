@@ -11,3 +11,6 @@ data/
 *.db-wal
 *.db-shm
 .wrangler/
+.dev.vars
+migration-dump.sql
+

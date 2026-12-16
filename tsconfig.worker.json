@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "types": [
+      "node"
+    ],
+    "lib": [
+      "ES2022"
+    ],
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "files": [
+    "node_modules/@cloudflare/workers-types/index.d.ts"
+  ],
+  "include": [
+    "worker/**/*.ts",
+    "server/db.ts",
+    "server/app.ts",
+    "src/shared/**/*.ts"
+  ]
+}

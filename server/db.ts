@@ -1,7 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import {
   ADM,
   RETENTION_MS,
@@ -11,18 +8,67 @@ import {
   seedGigs,
 } from "../src/shared/gigmailsData.ts";
 
-const DATA_DIR = path.resolve(process.cwd(), "data");
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+export interface SyncRunResult {
+  changes: number | bigint;
+  lastInsertRowid: number | bigint;
 }
 
-const DB_PATH = path.resolve(DATA_DIR, "gigmails.db");
-export const db = new DatabaseSync(DB_PATH);
+export interface SyncStatement {
+  run(...params: unknown[]): SyncRunResult;
+  get(...params: unknown[]): Record<string, unknown> | undefined;
+  all(...params: unknown[]): Record<string, unknown>[];
+}
 
-db.exec("PRAGMA journal_mode = WAL;");
-db.exec("PRAGMA foreign_keys = ON;");
+export interface SyncDatabaseAdapter {
+  exec(sql: string): void;
+  prepare(sql: string): SyncStatement;
+}
+
+let activeDb: SyncDatabaseAdapter | null = null;
+let activeTxRunner: (<T>(fn: () => T) => T) | null = null;
+
+export function setDatabase(
+  adapter: SyncDatabaseAdapter,
+  txRunner?: <T>(fn: () => T) => T
+): void {
+  activeDb = adapter;
+  activeTxRunner = txRunner || null;
+}
+
+function getActiveDb(): SyncDatabaseAdapter {
+  if (!activeDb) {
+    throw new Error("Database adapter has not been initialized.");
+  }
+  return activeDb;
+}
+
+export const db: SyncDatabaseAdapter = {
+  exec(sql: string): void {
+    getActiveDb().exec(sql);
+  },
+  prepare(sql: string): SyncStatement {
+    return getActiveDb().prepare(sql);
+  },
+};
+
+export function runTransaction<T>(fn: () => T): T {
+  if (activeTxRunner) {
+    return activeTxRunner(fn);
+  }
+  const database = getActiveDb();
+  database.exec("BEGIN");
+  try {
+    const result = fn();
+    database.exec("COMMIT");
+    return result;
+  } catch (err) {
+    database.exec("ROLLBACK");
+    throw err;
+  }
+}
 
 export function initSchema(): void {
+  db.exec("PRAGMA foreign_keys = ON;");
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       email TEXT PRIMARY KEY,
@@ -228,6 +274,12 @@ export function initSchema(): void {
       PRIMARY KEY (gig_id, lang),
       FOREIGN KEY (gig_id) REFERENCES gigs(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS auth_rate_limits (
+      ip TEXT PRIMARY KEY,
+      count INTEGER NOT NULL,
+      reset_at INTEGER NOT NULL
+    );
   `);
 
   // Safe idempotent column migrations for existing databases
@@ -319,8 +371,7 @@ export function seedInitialData(): void {
         removed_by_admin, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?)
     `);
-    db.exec("BEGIN");
-    try {
+    runTransaction(() => {
       for (const g of samples) {
         insert.run(
           g.id,
@@ -357,11 +408,7 @@ export function seedInitialData(): void {
           now
         );
       }
-      db.exec("COMMIT");
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
+    });
   }
 
   // Idempotently seed non-gig spam samples once (globally cleaned up after 3 hours)
@@ -420,8 +467,7 @@ export function processScheduledAndSnoozed(): { delivered: number; unsnoozed: nu
     .all(now) as { id: string; owner_email: string; title: string }[];
 
   if (dueScheduled.length > 0) {
-    db.exec("BEGIN");
-    try {
+    runTransaction(() => {
       const upd = db.prepare(
         `UPDATE gigs SET publish_status = 'published', scheduled_at = 0 WHERE id = ?`
       );
@@ -439,11 +485,7 @@ export function processScheduledAndSnoozed(): { delivered: number; unsnoozed: nu
           now
         );
       }
-      db.exec("COMMIT");
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
+    });
   }
 
   // Wake up expired snoozed items back into Inbox as unread (Gmail unsnooze mechanic)
