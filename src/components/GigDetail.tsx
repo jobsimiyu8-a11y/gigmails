@@ -1,23 +1,58 @@
 import React, { useEffect, useState } from "react";
 import {
+  APPLY_BOOST_EXTRA,
+  APPLY_BOOST_PRICE,
   CATS,
   GIGMAILS_INBOX,
   LANGS,
+  MAIL_RETENTION_DAYS,
+  SAFETY_JOB_FEE_NOTICE,
   ST,
+  WORKER_PLAN_PRICE,
+  categoryMatchesExact,
   fd,
   getGigOwnerAddress,
+  getGigUrgencyStatus,
   hm,
   isPro,
   mon,
   type GigRecord,
+  type PlanTypeId,
 } from "../shared/gigmailsData";
 import {
+  ApiError,
   apiFetch,
+  type ApplyQuotaInfo,
   type AuthUser,
+  type MessageEntry,
+  type MessagesListResponse,
   type ModStatePayload,
   type TranslationResult,
   type UserStatePayload,
 } from "../api/client";
+import { BrandLogo } from "./BrandLogo";
+import { MailClock } from "./MailClock";
+
+const LS_LAST_SKILLS = "gm_last_apply_skills";
+const LS_LAST_WHY = "gm_last_apply_why";
+
+function readPrefill(key: string): string {
+  try {
+    return window.localStorage.getItem(key) || "";
+  } catch {
+    return "";
+  }
+}
+
+function savePrefill(key: string, value: string): void {
+  try {
+    if (value.trim()) {
+      window.localStorage.setItem(key, value.trim().slice(0, 500));
+    }
+  } catch {
+    // ignore storage limits
+  }
+}
 
 interface GigDetailProps {
   gig: GigRecord;
@@ -25,6 +60,8 @@ interface GigDetailProps {
   state: UserStatePayload;
   mod: ModStatePayload;
   paid: boolean;
+  applyQuota?: ApplyQuotaInfo;
+  nowMs?: number;
   avs: (g: GigRecord) => [string, string];
   rem: (g: GigRecord) => number;
   locked: (g: GigRecord) => boolean;
@@ -32,7 +69,9 @@ interface GigDetailProps {
   currentLang: string | undefined;
   onTranslate: (gigId: string, lang: string) => void;
   onBack: () => void;
-  onOpenPay: () => void;
+  onOpenPay: (plan?: PlanTypeId) => void;
+  onOptimisticStar?: (gigId: string) => void;
+  onQuotaUpdate?: (q: ApplyQuotaInfo) => void;
   onRefresh: () => Promise<void>;
   toast: (msg: string) => void;
 }
@@ -74,6 +113,8 @@ export const GigDetail: React.FC<GigDetailProps> = ({
   user,
   state,
   mod,
+  applyQuota,
+  nowMs = Date.now(),
   avs,
   rem,
   locked,
@@ -82,24 +123,33 @@ export const GigDetail: React.FC<GigDetailProps> = ({
   onTranslate,
   onBack,
   onOpenPay,
+  onOptimisticStar,
+  onQuotaUpdate,
   onRefresh,
   toast,
 }) => {
-  // Application reply box state
   const [applyOpen, setApplyOpen] = useState(false);
   const [applyExpanded, setApplyExpanded] = useState(false);
   const [applyQuoteOpen, setApplyQuoteOpen] = useState(false);
   const [applyHelpersOpen, setApplyHelpersOpen] = useState(false);
   const [applyTemplatesOpen, setApplyTemplatesOpen] = useState(false);
   const [applyInfoOpen, setApplyInfoOpen] = useState(false);
-  const [why, setWhy] = useState("");
-  const [skills, setSkills] = useState("");
+  const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
+  const [optimisticApplied, setOptimisticApplied] = useState(false);
+  const [limitPrompt, setLimitPrompt] = useState<{
+    limit: number;
+    used: number;
+    resetsAt: number;
+    upgradePrice: number;
+  } | null>(null);
+
+  const [why, setWhy] = useState(() => readPrefill(LS_LAST_WHY));
+  const [skills, setSkills] = useState(() => readPrefill(LS_LAST_SKILLS));
   const [licence, setLicence] = useState("");
   const [q1, setQ1] = useState(false);
   const [q2, setQ2] = useState(false);
   const [q3, setQ3] = useState(false);
 
-  // Two-way thread Gmail reply chat box state
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyExpanded, setReplyExpanded] = useState(false);
   const [replyQuoteOpen, setReplyQuoteOpen] = useState(false);
@@ -108,6 +158,7 @@ export const GigDetail: React.FC<GigDetailProps> = ({
   const [replyInfoOpen, setReplyInfoOpen] = useState(false);
   const [replyTargetEmail, setReplyTargetEmail] = useState<string>("");
   const [msgText, setMsgText] = useState("");
+  const [showOlderThread, setShowOlderThread] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [inlineAction, setInlineAction] = useState<
@@ -115,11 +166,29 @@ export const GigDetail: React.FC<GigDetailProps> = ({
   >(null);
   const [snoozeDays, setSnoozeDays] = useState("1");
   const [labelInput, setLabelInput] = useState(state.labels[gig.id] || "");
+  const [olderMsgs, setOlderMsgs] = useState<MessageEntry[]>([]);
+  const [hasOlderMsgs, setHasOlderMsgs] = useState(false);
 
   const ownerAddr = getGigOwnerAddress(gig);
   const own = Boolean(gig.ownerEmail && gig.ownerEmail === user.email);
   const incomingApps = own ? state.ownerApps?.[gig.id] || [] : [];
-  const threadMsgs = state.msgs[gig.id] || [];
+  const stateMsgs = state.msgs[gig.id] || [];
+  const threadMsgs = React.useMemo(() => {
+    if (!olderMsgs.length) return stateMsgs;
+    const seen = new Set(
+      stateMsgs.map((m) => `${m.senderEmail || ""}|${m.t}|${m.m}`)
+    );
+    const merged = olderMsgs.filter(
+      (m) => !seen.has(`${m.senderEmail || ""}|${m.t}|${m.m}`)
+    );
+    return [...merged, ...stateMsgs];
+  }, [olderMsgs, stateMsgs]);
+
+  // Latest-message-first thread view
+  const threadLatestFirst = React.useMemo(
+    () => [...threadMsgs].reverse(),
+    [threadMsgs]
+  );
 
   useEffect(() => {
     setApplyOpen(false);
@@ -128,8 +197,11 @@ export const GigDetail: React.FC<GigDetailProps> = ({
     setApplyHelpersOpen(false);
     setApplyTemplatesOpen(false);
     setApplyInfoOpen(false);
-    setWhy("");
-    setSkills("");
+    setConfirmApplyOpen(false);
+    setOptimisticApplied(false);
+    setLimitPrompt(null);
+    setWhy(readPrefill(LS_LAST_WHY));
+    setSkills(readPrefill(LS_LAST_SKILLS));
     setLicence("");
     setQ1(false);
     setQ2(false);
@@ -143,8 +215,11 @@ export const GigDetail: React.FC<GigDetailProps> = ({
     setReplyInfoOpen(false);
     setReplyTargetEmail("");
     setMsgText("");
+    setShowOlderThread(false);
     setInlineAction(null);
     setLabelInput(state.labels[gig.id] || "");
+    setOlderMsgs([]);
+    setHasOlderMsgs(stateMsgs.length >= 20);
 
     if (!state.read.includes(gig.id)) {
       void apiFetch(`/api/gigs/${encodeURIComponent(gig.id)}/flag`, {
@@ -157,17 +232,25 @@ export const GigDetail: React.FC<GigDetailProps> = ({
   }, [gig.id]);
 
   const [statusLabel, statusClass] = avs(gig);
+  const remainCount = rem(gig);
+  const isRemoved = mod.removed.includes(gig.id);
+  const urgency = getGigUrgencyStatus(gig, nowMs, remainCount, isRemoved);
   const app = state.apps[gig.id];
-  const catMeta = CATS.find((x) => x[0] === gig.cat) || CATS[0];
+  const catMeta =
+    CATS.find((x) => categoryMatchesExact(x[0], gig.cat)) || CATS[0];
   const diffPct = Math.round((gig.pay / catMeta[2] - 1) * 100);
   const canApply =
-    (statusLabel === "AVAILABLE" || statusLabel === "LIMITED") && !app && !own;
+    !urgency.isClosed &&
+    (statusLabel === "AVAILABLE" || statusLabel === "LIMITED") &&
+    !app &&
+    !own;
   const isLocked = locked(gig);
   const isStarred = state.stars.includes(gig.id);
+  const isArchived = (state.archived || []).includes(gig.id);
   const isSpam = state.spam.includes(gig.id);
   const isTrash = state.trash.includes(gig.id);
   const snoozedUntil = state.snz[gig.id] || 0;
-  const isSnoozed = snoozedUntil > Date.now();
+  const isSnoozed = snoozedUntil > nowMs;
   const isOfferOrWanted =
     gig.kind === "offer" || gig.kind === "wanted" || gig.kind === "advert";
   const isAdvert = gig.kind === "advert";
@@ -180,6 +263,9 @@ export const GigDetail: React.FC<GigDetailProps> = ({
         ?.senderEmail ||
       GIGMAILS_INBOX
     : ownerAddr;
+
+  const quotaLimitReached =
+    Boolean(applyQuota && !applyQuota.unlimited && applyQuota.remaining <= 0);
 
   const sendFlag = async (action: string, extra: Record<string, unknown> = {}) => {
     setBusy(true);
@@ -196,14 +282,23 @@ export const GigDetail: React.FC<GigDetailProps> = ({
     }
   };
 
-  const handleApply = async () => {
-    if (statusLabel !== "AVAILABLE" && statusLabel !== "LIMITED") {
-      toast("This gig is no longer open");
-      return;
+  const validateBeforeApply = (): boolean => {
+    if (urgency.isClosed || (statusLabel !== "AVAILABLE" && statusLabel !== "LIMITED")) {
+      toast(`This gig is closed (${urgency.label})`);
+      return false;
     }
     if (isLocked) {
-      toast("Pay KSh 10 to unlock replies for today");
-      return;
+      toast(`Pay KSh ${WORKER_PLAN_PRICE} to unlock replies for 12 hours`);
+      return false;
+    }
+    if (quotaLimitReached && applyQuota) {
+      setLimitPrompt({
+        limit: applyQuota.limit,
+        used: applyQuota.used,
+        resetsAt: applyQuota.resetsAt,
+        upgradePrice: applyQuota.boostPrice,
+      });
+      return false;
     }
     if (why.trim().length < (isOfferOrWanted ? 10 : 20)) {
       toast(
@@ -213,28 +308,42 @@ export const GigDetail: React.FC<GigDetailProps> = ({
           ? "Say what you need, when and where"
           : "Explain why you are suitable (20+ characters)"
       );
-      return;
+      return false;
     }
     if (!isOfferOrWanted) {
       if (skills.trim().length < 3) {
         toast("List your simple skills");
-        return;
+        return false;
       }
       if (isPro(gig) && !licence.trim()) {
         toast("Professional gig: enter your licence or certificate number");
-        return;
+        return false;
       }
       if (!q1 || !q2 || !q3) {
         toast(
           "Please confirm you will be clean and well kempt, polite, and keep time"
         );
-        return;
+        return false;
       }
     }
+    return true;
+  };
+
+  const handleRequestApplyConfirm = () => {
+    if (!validateBeforeApply()) return;
+    setConfirmApplyOpen(true);
+  };
+
+  const handleApply = async () => {
+    if (!validateBeforeApply()) return;
+    setConfirmApplyOpen(false);
+    setOptimisticApplied(true);
+    savePrefill(LS_LAST_WHY, why);
+    savePrefill(LS_LAST_SKILLS, skills);
 
     setBusy(true);
     try {
-      const res = await apiFetch<{ message: string }>(
+      const res = await apiFetch<{ message: string; applyQuota?: ApplyQuotaInfo }>(
         `/api/gigs/${encodeURIComponent(gig.id)}/apply`,
         {
           method: "POST",
@@ -248,10 +357,22 @@ export const GigDetail: React.FC<GigDetailProps> = ({
           }),
         }
       );
+      if (res.applyQuota) {
+        onQuotaUpdate?.(res.applyQuota);
+      }
       setApplyOpen(false);
       await onRefresh();
-      toast(res.message);
+      toast(res.message || "Application sent ✓");
     } catch (err) {
+      setOptimisticApplied(false);
+      if (err instanceof ApiError && err.code === "APPLY_LIMIT") {
+        setLimitPrompt({
+          limit: err.limit ?? applyQuota?.limit ?? 5,
+          used: err.used ?? applyQuota?.used ?? 5,
+          resetsAt: err.resetsAt ?? applyQuota?.resetsAt ?? Date.now() + 86400_000,
+          upgradePrice: err.upgradePrice ?? applyQuota?.boostPrice ?? APPLY_BOOST_PRICE,
+        });
+      }
       toast(err instanceof Error ? err.message : "Could not submit application");
     } finally {
       setBusy(false);
@@ -357,7 +478,7 @@ export const GigDetail: React.FC<GigDetailProps> = ({
 
   const handleSendMessage = async () => {
     if (isLocked) {
-      toast("Pay KSh 10 to unlock replies for today");
+      toast(`Pay KSh ${WORKER_PLAN_PRICE} to unlock replies for 12 hours`);
       return;
     }
     const clean = msgText.trim();
@@ -398,11 +519,29 @@ export const GigDetail: React.FC<GigDetailProps> = ({
     }
   };
 
+  const handleLoadOlderMessages = async () => {
+    const oldestTs =
+      threadMsgs.find((m) => typeof m.createdAt === "number" && m.createdAt > 0)
+        ?.createdAt || Date.now();
+    setBusy(true);
+    try {
+      const res = await apiFetch<MessagesListResponse>(
+        `/api/gigs/${encodeURIComponent(gig.id)}/messages?limit=50&before=${oldestTs}`
+      );
+      setOlderMsgs((prev) => [...res.messages, ...prev]);
+      setHasOlderMsgs(Boolean(res.hasMore));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Could not load older messages");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const renderLockCard = () => (
     <>
       🔒 Locked.{" "}
-      <button type="button" className="btn o" onClick={onOpenPay}>
-        Pay KSh 10 (12 hours)
+      <button type="button" className="btn o" onClick={() => onOpenPay("worker")}>
+        Pay KSh {WORKER_PLAN_PRICE} via M-Pesa (12h)
       </button>
     </>
   );
@@ -419,9 +558,43 @@ export const GigDetail: React.FC<GigDetailProps> = ({
           type="button"
           className="pill"
           disabled={busy}
-          onClick={() => void sendFlag("star")}
+          onClick={() => {
+            if (onOptimisticStar) {
+              onOptimisticStar(gig.id);
+            } else {
+              void sendFlag("star");
+            }
+          }}
         >
           {isStarred ? "★" : "☆"} Star
+        </button>
+        <button
+          type="button"
+          className="pill"
+          disabled={busy}
+          onClick={async () => {
+            await sendFlag(isArchived ? "unarchive" : "archive");
+            if (!isArchived) {
+              onBack();
+              toast("Archived (still searchable in All Gigs)");
+            } else {
+              toast("Moved back to Inbox");
+            }
+          }}
+        >
+          {isArchived ? "📥 Move to Inbox" : "🗄️ Archive"}
+        </button>
+        <button
+          type="button"
+          className="pill"
+          disabled={busy}
+          onClick={async () => {
+            await sendFlag("unread");
+            onBack();
+            toast("Marked as unread");
+          }}
+        >
+          📩 Mark unread
         </button>
         <button
           type="button"
@@ -518,7 +691,7 @@ export const GigDetail: React.FC<GigDetailProps> = ({
             onClick={async () => {
               await sendFlag("trash");
               onBack();
-              toast("Moved to private Trash (45-day retention)");
+              toast(`Moved to private Trash (${MAIL_RETENTION_DAYS}-day retention)`);
             }}
           >
             🗑️
@@ -601,7 +774,7 @@ export const GigDetail: React.FC<GigDetailProps> = ({
           className="act"
           style={{ position: "static", background: "var(--ol)" }}
         >
-          <span>Not gig/job related or suspicious?</span>
+          <span>Not gig/job related, upfront-fee ask, or suspicious?</span>
           <button
             type="button"
             className="btn"
@@ -662,7 +835,11 @@ export const GigDetail: React.FC<GigDetailProps> = ({
         </div>
       )}
 
-      <div className="pn">
+      <div className="pn pn-detail">
+        <div className="safety-banner" role="note">
+          🛡️ <b>Safety Reminder:</b> {SAFETY_JOB_FEE_NOTICE}
+        </div>
+
         {isSpam && (
           <div className="wiki" style={{ background: "var(--ol)" }}>
             ⚠️ <b>In Private Spam:</b> Non-gig or reported messages live here
@@ -694,7 +871,7 @@ export const GigDetail: React.FC<GigDetailProps> = ({
         {isTrash && (
           <div className="wiki" style={{ background: "var(--ol)" }}>
             🗑️ <b>In Private Trash:</b> Items in Trash are deleted automatically
-            after <b>45 days</b>.{" "}
+            after <b>{MAIL_RETENTION_DAYS} days</b>.{" "}
             <button
               type="button"
               className="btn"
@@ -746,13 +923,22 @@ export const GigDetail: React.FC<GigDetailProps> = ({
           style={{
             display: "flex",
             alignItems: "center",
+            justifyContent: "space-between",
             gap: "8px",
-            marginBottom: "6px",
+            flexWrap: "wrap",
+            marginBottom: "8px",
           }}
         >
-          <span className="ico" style={{ height: "28px" }} />
-          <span className="wmk" style={{ height: "16px" }} />
+          <BrandLogo variant="detail" />
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+            <MailClock createdAt={gig.createdAt} nowMs={nowMs} />
+            <span className={`urgency-pill tone-${urgency.tone}`}>
+              {urgency.label}
+              {remainCount > 0 ? ` · ${remainCount}/${gig.total} spots left` : ""}
+            </span>
+          </div>
         </div>
+
         <h2>
           {isAdvert && (
             <>
@@ -773,7 +959,11 @@ export const GigDetail: React.FC<GigDetailProps> = ({
           {gig.verified || mod.ver.includes(gig.emp)
             ? "✔️ Verified employer"
             : "⚠️ Not yet verified"}{" "}
-          · ⭐ {gig.rating}/5 · <small style={{ color: "var(--mu)" }}>From: {ownerAddr} → {gig.recipientEmail || GIGMAILS_INBOX}</small> ·{" "}
+          · ⭐ {gig.rating}/5 ·{" "}
+          <small style={{ color: "var(--mu)" }}>
+            From: {ownerAddr} → {gig.recipientEmail || GIGMAILS_INBOX}
+          </small>{" "}
+          ·{" "}
           <button
             type="button"
             className="pill"
@@ -847,7 +1037,7 @@ export const GigDetail: React.FC<GigDetailProps> = ({
             🕐 {hm(gig.st)}–{hm(gig.en)} ({gig.hrs} hrs)
           </div>
           <div className="card">
-            👥 {rem(gig)} of {gig.total} positions left
+            👥 {remainCount} of {gig.total} positions left
           </div>
           <div className="card">🧰 {gig.skills}</div>
           <div className="card">
@@ -879,9 +1069,81 @@ export const GigDetail: React.FC<GigDetailProps> = ({
           {diffPct >= 0 ? "above" : "below"} market.
         </div>
 
-        {app ? (
+        {!own && applyQuota && (
+          <div className="apply-quota-meter">
+            <div>
+              <b>
+                {applyQuota.unlimited
+                  ? "Applications today: Unlimited (Admin)"
+                  : `Applications today: ${applyQuota.used}/${applyQuota.limit}`}
+              </b>
+              {!applyQuota.unlimited && (
+                <small style={{ color: "var(--mu)", marginLeft: "8px" }}>
+                  Window: {applyQuota.windowHours}h · Resets{" "}
+                  {new Date(applyQuota.resetsAt).toLocaleTimeString([], {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })}
+                </small>
+              )}
+            </div>
+            {!applyQuota.unlimited && applyQuota.remaining <= 1 && (
+              <button
+                type="button"
+                className="pill"
+                onClick={() => onOpenPay("apply_boost")}
+              >
+                ⚡ Boost +{applyQuota.boostExtraPerPack} applies (KSh{" "}
+                {applyQuota.boostPrice})
+              </button>
+            )}
+          </div>
+        )}
+
+        {limitPrompt && (
+          <div
+            className="card"
+            style={{ background: "var(--ol)", borderColor: "var(--o)" }}
+          >
+            <b>
+              🚫 Daily application limit reached ({limitPrompt.used}/{limitPrompt.limit})
+            </b>
+            <p style={{ margin: "6px 0" }}>
+              Your rolling {applyQuota?.windowHours ?? 24}h quota resets at{" "}
+              <b>{new Date(limitPrompt.resetsAt).toLocaleString()}</b>. Need to
+              apply right now? Unlock <b>+{applyQuota?.boostExtraPerPack ?? APPLY_BOOST_EXTRA} extra applications</b>{" "}
+              for <b>KSh {limitPrompt.upgradePrice}</b> via M-Pesa (manual Admin approval).
+            </p>
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => onOpenPay("apply_boost")}
+              >
+                Pay KSh {limitPrompt.upgradePrice} via M-Pesa (Apply Boost)
+              </button>
+              <button
+                type="button"
+                className="pill"
+                onClick={() => setLimitPrompt(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {optimisticApplied && !app ? (
+          <div className="card" style={{ borderColor: "#137333", background: "#e6f4ea" }}>
+            <b style={{ color: "#137333" }}>Application sent ✓</b> — delivering to{" "}
+            {ownerAddr}’s inbox…
+          </div>
+        ) : app ? (
           <>
             <div className="card">
+              <div style={{ marginBottom: "6px", color: "#137333", fontWeight: 700 }}>
+                ✓ Application sent
+              </div>
               <small>
                 Your {isOfferOrWanted ? "booking note" : "application"} (saved in
                 Outbox):
@@ -1061,19 +1323,32 @@ export const GigDetail: React.FC<GigDetailProps> = ({
                   inbox and saves in your private Outbox.
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setApplyOpen(true)}
-              >
-                {isAdvert
-                  ? "Reply privately"
-                  : gig.kind === "wanted"
-                  ? "Offer job · Apply this gig"
-                  : gig.kind === "offer"
-                  ? "Book tasker · Apply this gig"
-                  : "Apply this gig"}
-              </button>
+              {quotaLimitReached && applyQuota ? (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ background: "var(--o)" }}
+                  onClick={() => onOpenPay("apply_boost")}
+                >
+                  Daily limit reached · Boost +
+                  {applyQuota.boostExtraPerPack} (KSh {applyQuota.boostPrice})
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={urgency.isClosed}
+                  onClick={() => setApplyOpen(true)}
+                >
+                  {isAdvert
+                    ? "Reply privately"
+                    : gig.kind === "wanted"
+                    ? "Offer job · Apply this gig"
+                    : gig.kind === "offer"
+                    ? "Book tasker · Apply this gig"
+                    : "Apply this gig"}
+                </button>
+              )}
             </div>
           ) : (
             <div className={`gm-reply ${applyExpanded ? "exp" : ""}`}>
@@ -1244,14 +1519,53 @@ export const GigDetail: React.FC<GigDetailProps> = ({
                 </div>
               )}
 
+              {confirmApplyOpen && (
+                <div
+                  className="card"
+                  style={{
+                    background: "var(--gl)",
+                    borderColor: "var(--g)",
+                    marginBottom: "8px",
+                  }}
+                >
+                  <b>Confirm application to {gig.emp}?</b>
+                  <div style={{ fontSize: "12px", color: "var(--mu)", margin: "4px 0 8px" }}>
+                    {gig.title} · {mon(gig.pay)} · {fd(gig.date)} ({hm(gig.st)})
+                    {applyQuota && !applyQuota.unlimited && (
+                      <>
+                        {" "}
+                        · Uses 1 of {applyQuota.remaining} remaining daily applies
+                      </>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy || urgency.isClosed}
+                      onClick={() => void handleApply()}
+                    >
+                      Confirm &amp; Send
+                    </button>
+                    <button
+                      type="button"
+                      className="pill"
+                      onClick={() => setConfirmApplyOpen(false)}
+                    >
+                      Edit reply
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="gm-reply-bar">
                 <div className="gm-reply-tools">
                   <div className="gm-split">
                     <button
                       type="button"
                       className="gm-send"
-                      disabled={busy}
-                      onClick={() => void handleApply()}
+                      disabled={busy || urgency.isClosed}
+                      onClick={handleRequestApplyConfirm}
                     >
                       Send
                     </button>
@@ -1279,7 +1593,9 @@ export const GigDetail: React.FC<GigDetailProps> = ({
                     title="Insert gig reference"
                     onClick={() =>
                       setWhy((prev) =>
-                        prev ? `${prev.trim()} [Gig Ref: ${gig.id}]` : `[Gig Ref: ${gig.id}]`
+                        prev
+                          ? `${prev.trim()} [Gig Ref: ${gig.id}]`
+                          : `[Gig Ref: ${gig.id}]`
                       )
                     }
                   >
@@ -1325,9 +1641,7 @@ export const GigDetail: React.FC<GigDetailProps> = ({
                   className="gm-ic"
                   title="Discard reply"
                   onClick={() => {
-                    setWhy("");
-                    setSkills("");
-                    setLicence("");
+                    setConfirmApplyOpen(false);
                     setApplyOpen(false);
                   }}
                 >
@@ -1338,30 +1652,72 @@ export const GigDetail: React.FC<GigDetailProps> = ({
           )
         ) : (
           <button type="button" className="btn" disabled>
-            Applications closed ({statusLabel})
+            Applications closed ({urgency.label || statusLabel})
           </button>
         )}
 
         <h3>Thread</h3>
-        {threadMsgs.length > 0 ? (
-          threadMsgs.map((x, idx) => {
-            const isFromMe = x.senderEmail === user.email;
-            const senderDisplay = isFromMe
-              ? "You"
-              : x.senderName || x.senderEmail || ownerAddr;
-            const recipientDisplay = x.recipientEmail || ownerAddr;
-            return (
-              <div key={idx} className="card">
-                <small style={{ color: "var(--mu)" }}>
-                  <b>{senderDisplay}</b> ({x.senderEmail || user.email}) →{" "}
-                  {recipientDisplay} · {x.t}
-                </small>
-                <div style={{ marginTop: "4px", whiteSpace: "pre-wrap" }}>
-                  {x.m}
-                </div>
+        {threadLatestFirst.length > 0 ? (
+          <>
+            {(showOlderThread ? threadLatestFirst : threadLatestFirst.slice(0, 1)).map(
+              (x, idx) => {
+                const isFromMe = x.senderEmail === user.email;
+                const senderDisplay = isFromMe
+                  ? "You"
+                  : x.senderName || x.senderEmail || ownerAddr;
+                const recipientDisplay = x.recipientEmail || ownerAddr;
+                return (
+                  <div key={`${x.createdAt || idx}-${idx}`} className="card">
+                    <small style={{ color: "var(--mu)" }}>
+                      <b>{senderDisplay}</b> ({x.senderEmail || user.email}) →{" "}
+                      {recipientDisplay} · {x.t}
+                      {idx === 0 && (
+                        <span
+                          style={{
+                            marginLeft: "6px",
+                            color: "var(--g)",
+                            fontWeight: 700,
+                          }}
+                        >
+                          Latest
+                        </span>
+                      )}
+                    </small>
+                    <div style={{ marginTop: "4px", whiteSpace: "pre-wrap" }}>
+                      {x.m}
+                    </div>
+                  </div>
+                );
+              }
+            )}
+            {(threadLatestFirst.length > 1 || hasOlderMsgs) && (
+              <div style={{ margin: "6px 0 10px", display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                {threadLatestFirst.length > 1 && (
+                  <button
+                    type="button"
+                    className="pill"
+                    onClick={() => setShowOlderThread((v) => !v)}
+                  >
+                    {showOlderThread
+                      ? "Hide older messages"
+                      : `Show ${threadLatestFirst.length - 1} older message${
+                          threadLatestFirst.length - 1 > 1 ? "s" : ""
+                        }`}
+                  </button>
+                )}
+                {showOlderThread && hasOlderMsgs && (
+                  <button
+                    type="button"
+                    className="pill"
+                    disabled={busy}
+                    onClick={() => void handleLoadOlderMessages()}
+                  >
+                    ↓ Load earlier messages from server
+                  </button>
+                )}
               </div>
-            );
-          })
+            )}
+          </>
         ) : (
           <small>No messages yet. Conversations stay linked to this gig.</small>
         )}
@@ -1369,13 +1725,23 @@ export const GigDetail: React.FC<GigDetailProps> = ({
         {isLocked ? (
           <div style={{ marginTop: "6px" }}>{renderLockCard()}</div>
         ) : !replyOpen ? (
-          <div style={{ marginTop: "8px", display: "flex", gap: "8px", flexWrap: "wrap" }}>
+          <div
+            style={{
+              marginTop: "8px",
+              display: "flex",
+              gap: "8px",
+              flexWrap: "wrap",
+            }}
+          >
             <button
               type="button"
               className="btn o"
               onClick={() => setReplyOpen(true)}
             >
-              ↩ Reply {own && incomingApps.length ? `to ${defaultThreadRecipient}` : `to ${ownerAddr}`}
+              ↩ Reply{" "}
+              {own && incomingApps.length
+                ? `to ${defaultThreadRecipient}`
+                : `to ${ownerAddr}`}
             </button>
           </div>
         ) : (
@@ -1475,7 +1841,8 @@ export const GigDetail: React.FC<GigDetailProps> = ({
                     <>
                       <div>
                         On {threadMsgs[threadMsgs.length - 1].t},{" "}
-                        {threadMsgs[threadMsgs.length - 1].senderEmail || ownerAddr}{" "}
+                        {threadMsgs[threadMsgs.length - 1].senderEmail ||
+                          ownerAddr}{" "}
                         wrote:
                       </div>
                       <div>{threadMsgs[threadMsgs.length - 1].m}</div>
@@ -1511,7 +1878,9 @@ export const GigDetail: React.FC<GigDetailProps> = ({
                     type="button"
                     className="pill"
                     onClick={() => {
-                      setMsgText((prev) => (prev ? `${prev.trim()} ${tpl}` : tpl));
+                      setMsgText((prev) =>
+                        prev ? `${prev.trim()} ${tpl}` : tpl
+                      );
                       setReplyTemplatesOpen(false);
                     }}
                   >
@@ -1522,7 +1891,13 @@ export const GigDetail: React.FC<GigDetailProps> = ({
             )}
 
             {replyInfoOpen && (
-              <div style={{ fontSize: "12px", color: "var(--mu)", marginBottom: "6px" }}>
+              <div
+                style={{
+                  fontSize: "12px",
+                  color: "var(--mu)",
+                  marginBottom: "6px",
+                }}
+              >
                 Text-only reply — delivered directly to recipient’s Inbox.
               </div>
             )}
@@ -1561,7 +1936,9 @@ export const GigDetail: React.FC<GigDetailProps> = ({
                   title="Insert gig reference"
                   onClick={() =>
                     setMsgText((prev) =>
-                      prev ? `${prev.trim()} [Gig Ref: ${gig.id}]` : `[Gig Ref: ${gig.id}]`
+                      prev
+                        ? `${prev.trim()} [Gig Ref: ${gig.id}]`
+                        : `[Gig Ref: ${gig.id}]`
                     )
                   }
                 >
@@ -1584,8 +1961,9 @@ export const GigDetail: React.FC<GigDetailProps> = ({
                   className="gm-ic"
                   title="Insert signature"
                   onClick={() =>
-                    setMsgText((prev) =>
-                      `${prev.trimEnd()}\n\n— ${user.name} (${user.email})`
+                    setMsgText(
+                      (prev) =>
+                        `${prev.trimEnd()}\n\n— ${user.name} (${user.email})`
                     )
                   }
                 >
@@ -1615,6 +1993,52 @@ export const GigDetail: React.FC<GigDetailProps> = ({
           </div>
         )}
       </div>
+
+      {!own && !app && !applyOpen && (
+        <div className="sticky-apply-bar">
+          <div className="sticky-apply-meta">
+            <b className="pay">{mon(gig.pay)}</b>
+            <small>{urgency.label}</small>
+          </div>
+          {urgency.isClosed ? (
+            <button type="button" className="btn" disabled>
+              {urgency.label}
+            </button>
+          ) : isLocked ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => onOpenPay("worker")}
+            >
+              Pay KSh {WORKER_PLAN_PRICE} to Apply
+            </button>
+          ) : quotaLimitReached && applyQuota ? (
+            <button
+              type="button"
+              className="btn"
+              style={{ background: "var(--o)" }}
+              onClick={() => onOpenPay("apply_boost")}
+            >
+              Boost +{applyQuota.boostExtraPerPack} (KSh {applyQuota.boostPrice})
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setApplyOpen(true);
+                window.setTimeout(() => {
+                  document.getElementById("ap1")?.focus();
+                }, 40);
+              }}
+            >
+              {isAdvert ? "Reply privately" : "Apply now"}
+            </button>
+          )}
+        </div>
+      )}
     </>
   );
 };
+
+export default GigDetail;

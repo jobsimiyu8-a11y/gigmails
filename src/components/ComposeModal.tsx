@@ -1,12 +1,15 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   CATS,
   FLD,
   GIGMAILS_INBOX,
   PROH,
   REG,
+  SAFETY_JOB_FEE_NOTICE,
   TODAY,
+  hasUpfrontFeeScam,
   mon,
+  resolveExactCategory,
 } from "../shared/gigmailsData";
 import { ApiError, apiFetch, type DraftEntry } from "../api/client";
 
@@ -14,6 +17,7 @@ interface ComposeModalProps {
   open: boolean;
   userEmail: string;
   businessActive: boolean;
+  approvedTypes?: { n: string }[];
   initialDraft: DraftEntry;
   draftId: number | null;
   onClose: () => void;
@@ -107,6 +111,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   open,
   userEmail,
   businessActive,
+  approvedTypes = [],
   initialDraft,
   draftId,
   onClose,
@@ -130,8 +135,12 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [pendingScheduleAt, setPendingScheduleAt] = useState<number>(0);
   const [busy, setBusy] = useState(false);
 
+  const wasOpenRef = useRef(false);
+  const lastDraftKeyRef = useRef<string>("");
+
   useEffect(() => {
-    if (open) {
+    const draftKey = `${draftId ?? "new"}:${initialDraft.kind ?? ""}:${initialDraft.title ?? ""}`;
+    if (open && (!wasOpenRef.current || lastDraftKeyRef.current !== draftKey)) {
       setForm(buildInitialForm(initialDraft));
       setCurrentDraftId(draftId);
       setDirty(false);
@@ -140,7 +149,9 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       setPendingRegConfirm(false);
       setScheduleOpen(false);
       setPendingScheduleAt(0);
+      lastDraftKeyRef.current = draftKey;
     }
+    wasOpenRef.current = open;
   }, [open, initialDraft, draftId]);
 
   if (!open) return null;
@@ -257,14 +268,23 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         errors.push("the promise to be clean, polite and punctual");
       }
     }
+    const exactCat = resolveExactCategory(
+      form.cat,
+      approvedTypes.map((t) => t.n)
+    );
+    if (!exactCat) errors.push("a valid category");
     if (errors.length) {
       toast("Please add: " + errors.join(", "));
       return;
     }
 
-    const screenText = `${form.title} ${form.desc} ${form.skills} ${form.about} ${form.expect}`;
+    const screenText = `${form.title} ${form.desc} ${form.skills} ${form.about} ${form.expect} ${form.terms}`;
     if (PROH.test(screenText)) {
       toast("Blocked: this matches a prohibited gig type. See More ▸ Prohibited gigs.");
+      return;
+    }
+    if (hasUpfrontFeeScam(screenText)) {
+      toast("Blocked: employers cannot charge applicants a fee to apply or get hired.");
       return;
     }
     if (REG.test(screenText) && !regConfirmed) {
@@ -284,6 +304,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         method: "POST",
         body: JSON.stringify({
           ...form,
+          cat: exactCat,
           vis: "Public",
           date: form.date || (isAdvert ? TODAY : ""),
           total: form.total.trim() ? form.total : isAdvert ? "1" : "",
@@ -328,7 +349,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const presets = getPresetScheduleTimes();
 
   return (
-    <div id="cw" style={{ display: "block" }}>
+    <div id="cw" className="compose-sheet" style={{ display: "block" }}>
       <h4>
         <span>
           New GigMail ·{" "}
@@ -365,6 +386,10 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             Compose is <b>Public</b> in your chosen category · replies stay private
           </small>
         </div>
+      </div>
+
+      <div className="safety-banner" style={{ margin: "8px 12px 0" }} role="note">
+        🛡️ {SAFETY_JOB_FEE_NOTICE}
       </div>
 
       {isAdvert && !businessActive && (
@@ -426,6 +451,13 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                     {c[0]}
                   </option>
                 ))}
+                {approvedTypes
+                  .filter((t) => !CATS.some((c) => c[0].toLowerCase() === t.n.toLowerCase()))
+                  .map((t) => (
+                    <option key={t.n} value={t.n}>
+                      {t.n}
+                    </option>
+                  ))}
               </select>
             ) : type === "b" ? (
               <select
@@ -734,3 +766,5 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     </div>
   );
 };
+
+export default ComposeModal;

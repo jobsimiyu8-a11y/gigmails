@@ -3,7 +3,7 @@
 GM Gigmails runs on two runtimes sharing one Hono core (`server/app.ts`) and synchronous SQLite database core (`server/db.ts`):
 
 - **Local / AI Studio preview (Node):** `server.ts` mounts `createApp()` via `@hono/node-server` + `server/node-db.ts` (`node:sqlite` at `./data/gigmails.db`) and Vite middleware (dev) or `./dist` static serving (prod).
-- **Cloudflare Workers (Production):** `cloudflare/worker.ts` serves static SPA assets via `env.ASSETS`, routes `/api/*` to the singleton SQLite-backed Durable Object `GigmailsDO` (`idFromName("main")`), and runs a 5-minute Cron (`*/5 * * * *`) calling `runMaintenance()` to enforce global 3-hour spam cleanup, 45-day retention cleanup, and scheduled/snoozed delivery.
+- **Cloudflare Workers (Production):** `cloudflare/worker.ts` serves static SPA assets via `env.ASSETS`, routes `/api/*` to the singleton SQLite-backed Durable Object `GigmailsDO` (`idFromName("main")`), and runs a 5-minute Cron (`*/5 * * * *`) calling `runMaintenance()` to enforce global 3-hour spam cleanup, 30-day disappearing mail retention cleanup, and scheduled/snoozed delivery.
 
 ---
 
@@ -52,9 +52,10 @@ npx vite build && npx wrangler deploy
    ```bash
    curl https://<your-worker>.workers.dev/api/health
    ```
-   Expected response: `{"ok":true,"retentionDays":45,"lastPurge":...}`.
+   Expected response: `{"ok":true,"retentionDays":30,"lastPurge":...}`.
 2. Verify unknown API routes return JSON `404` (never HTML):
    ```bash
    curl -i https://<your-worker>.workers.dev/api/nonexistent
    ```
-3. Open your deployed URL in a browser, register or sign in, post a gig, refresh on any view, and confirm scheduled/3h spam/45-day retention cron logs under Cloudflare Dashboard → Workers → Logs.
+3. Open your deployed URL in a browser, register or sign in, post a gig, refresh on any view, and confirm scheduled/3h spam/30-day disappearing mail cron logs under Cloudflare Dashboard → Workers → Logs.
+4. Confirm Worker Plan (KSh 20 / 12h), Apply Boost (KSh 50 / +10 applies), and Security firewall settings (`SECURITY.md`) work as expected via Admin → Settings.

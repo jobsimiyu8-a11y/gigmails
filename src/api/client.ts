@@ -13,10 +13,23 @@ export function getAuthToken(): string | null {
 export class ApiError extends Error {
   status: number;
   code?: string;
-  constructor(message: string, status: number, code?: string) {
+  limit?: number;
+  used?: number;
+  resetsAt?: number;
+  upgradePrice?: number;
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    extra?: { limit?: number; used?: number; resetsAt?: number; upgradePrice?: number }
+  ) {
     super(message);
     this.status = status;
     this.code = code;
+    this.limit = extra?.limit;
+    this.used = extra?.used;
+    this.resetsAt = extra?.resetsAt;
+    this.upgradePrice = extra?.upgradePrice;
   }
 }
 
@@ -46,7 +59,13 @@ export async function apiFetch<T = unknown>(
     throw new ApiError(
       String(data.error || `Request failed (${res.status})`),
       res.status,
-      typeof data.code === "string" ? data.code : undefined
+      typeof data.code === "string" ? data.code : undefined,
+      {
+        limit: typeof data.limit === "number" ? data.limit : undefined,
+        used: typeof data.used === "number" ? data.used : undefined,
+        resetsAt: typeof data.resetsAt === "number" ? data.resetsAt : undefined,
+        upgradePrice: typeof data.upgradePrice === "number" ? data.upgradePrice : undefined,
+      }
     );
   }
   return data as T;
@@ -78,6 +97,7 @@ export interface MessageEntry {
   senderEmail?: string;
   senderName?: string;
   recipientEmail?: string;
+  createdAt?: number;
 }
 
 export interface DraftEntry {
@@ -132,8 +152,39 @@ export interface AlertPrefs {
   minPay: number;
 }
 
+export interface ApplyQuotaInfo {
+  used: number;
+  baseLimit: number;
+  boostExtra: number;
+  limit: number;
+  remaining: number;
+  resetsAt: number;
+  windowHours: number;
+  boostPrice: number;
+  boostExtraPerPack: number;
+  unlimited: boolean;
+}
+
+export interface ApplySettings {
+  windowHours: number;
+  baseLimit: number;
+  boostPrice: number;
+  boostExtra: number;
+}
+
+export interface BlockedIpRecord {
+  ip: string;
+  reason: string;
+  strikes: number;
+  blockedUntil: number;
+  manual: boolean;
+  lastPath: string;
+  updatedAt: number;
+}
+
 export interface UserStatePayload {
   stars: string[];
+  archived?: string[];
   snz: Record<string, number>;
   trash: string[];
   spam: string[];
@@ -175,6 +226,8 @@ export interface PaymentEntry {
 }
 
 export interface FullStateResponse {
+  serverTime?: number;
+  hasMoreGigs?: boolean;
   gigs: GigRecord[];
   state: UserStatePayload;
   mod: ModStatePayload;
@@ -185,8 +238,57 @@ export interface FullStateResponse {
     subUntil: number;
     businessActive: boolean;
     payments: PaymentEntry[];
+    applyQuota?: ApplyQuotaInfo;
   };
+  applyQuota?: ApplyQuotaInfo;
   unreadNotifications: number;
+}
+
+export interface SyncResponse {
+  serverTime: number;
+  gigs: GigRecord[];
+  deletedGigIds: string[];
+  flags: {
+    stars: string[];
+    archived?: string[];
+    snz: Record<string, number>;
+    trash: string[];
+    spam: string[];
+    read: string[];
+    labels: Record<string, string>;
+  };
+  appsChanged: Record<string, AppEntry>;
+  ownerAppsChanged: Record<string, OwnerAppEntry[]>;
+  messagesNew: (MessageEntry & { gigId: string })[];
+  notificationsNew: NotificationItem[];
+  unreadNotifications: number;
+  access: FullStateResponse["access"];
+  applyQuota?: ApplyQuotaInfo;
+  mod: ModStatePayload;
+}
+
+export interface WsTicketResponse {
+  ticket: string;
+  expiresAt: number;
+  wsPath: string;
+  wsSupported: boolean;
+}
+
+export interface RealtimeEvent {
+  type: string;
+  ts?: number;
+  gigId?: string;
+  paymentId?: string;
+  status?: string;
+  planType?: string;
+  until?: number;
+  kind?: string;
+  category?: string;
+  applicantEmail?: string;
+  email?: string;
+  code?: string;
+  amount?: number;
+  [key: string]: unknown;
 }
 
 export interface NotificationItem {
@@ -213,6 +315,17 @@ export interface PurgeStats {
   ranAt: number;
 }
 
+export interface NotificationsListResponse {
+  notifications: NotificationItem[];
+  hasMore?: boolean;
+  alertPrefs?: AlertPrefs;
+}
+
+export interface MessagesListResponse {
+  messages: MessageEntry[];
+  hasMore?: boolean;
+}
+
 export interface AdminOverviewResponse {
   counts: {
     removed: number;
@@ -220,6 +333,7 @@ export interface AdminOverviewResponse {
     paymentsWaiting: number;
   };
   gigs: GigRecord[];
+  hasMoreGigs?: boolean;
   removedIds: string[];
   verEmps: string[];
   types: {
@@ -240,6 +354,7 @@ export interface AdminOverviewResponse {
     suspended: boolean;
     accessToday: boolean;
   }[];
+  hasMoreUsers?: boolean;
   payments: {
     id: string;
     email: string;
@@ -251,7 +366,10 @@ export interface AdminOverviewResponse {
     amount?: number;
     cycle?: string;
   }[];
+  hasMorePayments?: boolean;
   paynum: string;
+  applySettings?: ApplySettings;
+  blockedIps?: BlockedIpRecord[];
   lastPurge: PurgeStats | null;
 }
 

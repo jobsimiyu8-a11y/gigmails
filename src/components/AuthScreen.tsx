@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { DOM } from "../shared/gigmailsData";
 import { apiFetch, setAuthToken, type AuthUser } from "../api/client";
+import { BrandLogo } from "./BrandLogo";
 
 interface AuthScreenProps {
   onAuthenticated: (user: AuthUser) => void;
@@ -162,7 +163,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
           }
         }}
       >
-        <span className="ico" style={{ height: "48px" }} />
+        <div style={{ display: "flex", justifyContent: "center", marginBottom: "8px" }}>
+          <BrandLogo variant="hero" />
+        </div>
         <h2>{title}</h2>
         <p style={{ color: "var(--mu)" }}>{subtitle}</p>
 

@@ -1,14 +1,25 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  APPLY_BASE_LIMIT,
+  APPLY_BOOST_EXTRA,
+  APPLY_BOOST_PRICE,
+  APPLY_WINDOW_HOURS,
+  BUSINESS_ANNUAL_PRICE,
+  BUSINESS_MONTHLY_PRICE,
   CAT2,
   CATS,
+  MAIL_RETENTION_DAYS,
   PAYMENT_PLANS,
   PROH,
   PROHT,
   REG,
   ST,
   TODAY,
+  WORKER_ANNUAL_PRICE,
+  WORKER_PLAN_PRICE,
+  categoryMatchesExact,
   fd,
+  formatNairobiTime,
   hm,
   hue,
   mon,
@@ -18,12 +29,15 @@ import {
 import {
   ApiError,
   apiFetch,
+  setAuthToken,
   type AdminOverviewResponse,
   type AlertPrefs,
+  type ApplyQuotaInfo,
   type AuthUser,
   type DraftEntry,
   type ModStatePayload,
   type NotificationItem,
+  type NotificationsListResponse,
   type PaymentEntry,
   type UserStatePayload,
 } from "../api/client";
@@ -40,6 +54,10 @@ interface PanelsProps {
   subUntil: number;
   businessActive: boolean;
   payments: PaymentEntry[];
+  defaultPayPlan?: PlanTypeId;
+  applyQuota?: ApplyQuotaInfo;
+  realtimeTick?: number;
+  onAccessExpired?: () => void;
   onBack: () => void;
   onSelectPanel: (p: string) => void;
   onSelectFold: (f: string) => void;
@@ -61,6 +79,41 @@ const IN_STYLE: React.CSSProperties = {
   background: "var(--sf)",
 };
 
+function formatCountdown(targetTs: number, nowTs: number): string {
+  const diff = Math.max(0, targetTs - nowTs);
+  if (diff <= 0) return "Expired";
+  const totalSec = Math.floor(diff / 1000);
+  const days = Math.floor(totalSec / 86400);
+  const hrs = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (days > 0) return `${days}d ${hrs}h ${mins}m`;
+  return `${hrs}h ${String(mins).padStart(2, "0")}m ${String(secs).padStart(2, "0")}s`;
+}
+
+function playBeepAlert(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.value = 880;
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.25);
+  } catch {
+    // ignore audio errors
+  }
+}
+
 export const Panels: React.FC<PanelsProps> = ({
   panel,
   user,
@@ -73,6 +126,10 @@ export const Panels: React.FC<PanelsProps> = ({
   subUntil,
   businessActive,
   payments,
+  defaultPayPlan,
+  applyQuota,
+  realtimeTick = 0,
+  onAccessExpired,
   onBack,
   onSelectPanel,
   onSelectFold,
@@ -97,24 +154,56 @@ export const Panels: React.FC<PanelsProps> = ({
 
   // Payment & Plan state
   const [selectedPlan, setSelectedPlan] = useState<PlanTypeId>(
-    panel === "sub" ? "business_monthly" : "worker"
+    panel === "sub" ? "business_monthly" : defaultPayPlan || "worker"
   );
   const explicitPlanRef = useRef(false);
   const [payPhone, setPayPhone] = useState("");
   const [payCode, setPayCode] = useState("");
+  const [optimisticPays, setOptimisticPays] = useState<PaymentEntry[]>([]);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const expiredNotifiedRef = useRef<string>("");
 
   useEffect(() => {
     if (panel === "pay") {
       if (explicitPlanRef.current) {
         explicitPlanRef.current = false;
       } else {
-        setSelectedPlan("worker");
+        setSelectedPlan(defaultPayPlan || "worker");
       }
     }
-  }, [panel]);
+  }, [panel, defaultPayPlan]);
+
+  // Live countdown ticker for active plans on Pay / Sub panels
+  useEffect(() => {
+    if ((panel !== "sub" && panel !== "pay") || user.admin) return;
+    const hasActive = (paid && accUntil > 0) || (businessActive && subUntil > 0);
+    if (!hasActive) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setNowTick(now);
+      const wExp = paid && accUntil > 0 && accUntil <= now;
+      const bExp = businessActive && subUntil > 0 && subUntil <= now;
+      if (wExp || bExp) {
+        const key = `${wExp ? accUntil : 0}:${bExp ? subUntil : 0}`;
+        if (expiredNotifiedRef.current !== key) {
+          expiredNotifiedRef.current = key;
+          onAccessExpired?.();
+        }
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [panel, paid, accUntil, businessActive, subUntil, user.admin, onAccessExpired]);
+
+  // Prune optimistic payments once real payment rows appear from server
+  useEffect(() => {
+    if (!optimisticPays.length) return;
+    const serverCodes = new Set(payments.map((p) => p.code));
+    setOptimisticPays((prev) => prev.filter((p) => !serverCodes.has(p.code)));
+  }, [payments, optimisticPays.length]);
 
   // Email Notification Simulation state
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [hasMoreNotifs, setHasMoreNotifs] = useState(false);
   const [notifTab, setNotifTab] = useState<
     "all" | "gig_match" | "status_change" | "prefs"
   >("all");
@@ -134,6 +223,23 @@ export const Panels: React.FC<PanelsProps> = ({
   const [adQuery, setAdQuery] = useState("");
   const [adminData, setAdminData] = useState<AdminOverviewResponse | null>(null);
   const [adPaynum, setAdPaynum] = useState("");
+  const [adBaseLimit, setAdBaseLimit] = useState(String(APPLY_BASE_LIMIT));
+  const [adWindowHours, setAdWindowHours] = useState(String(APPLY_WINDOW_HOURS));
+  const [adBoostPrice, setAdBoostPrice] = useState(String(APPLY_BOOST_PRICE));
+  const [adBoostExtra, setAdBoostExtra] = useState(String(APPLY_BOOST_EXTRA));
+  const adSettingsInitRef = useRef(false);
+  const [blockIpInput, setBlockIpInput] = useState("");
+  const [blockReasonInput, setBlockReasonInput] = useState("");
+  const [adGigsLimit, setAdGigsLimit] = useState(40);
+  const [adPayLimit, setAdPayLimit] = useState(50);
+  const [adUsersLimit, setAdUsersLimit] = useState(50);
+  const [soundEnabled, setSoundEnabled] = useState(false);
+  const prevWaitingRef = useRef<number | null>(null);
+
+  // Account password rotation state
+  const [curPw, setCurPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confPw, setConfPw] = useState("");
 
   // Settings reset confirmation
   const [confirmReset, setConfirmReset] = useState(false);
@@ -197,35 +303,61 @@ export const Panels: React.FC<PanelsProps> = ({
     ]);
   };
 
-  const loadNotifications = async () => {
+  const loadNotifications = async (appendOffset = 0) => {
     try {
-      const res = await apiFetch<{
-        notifications: NotificationItem[];
-        alertPrefs?: AlertPrefs;
-      }>("/api/notifications");
-      setNotifications(res.notifications || []);
+      const res = await apiFetch<NotificationsListResponse>(
+        `/api/notifications?limit=50&offset=${appendOffset}`
+      );
+      if (appendOffset > 0) {
+        setNotifications((prev) => {
+          const seen = new Set(prev.map((n) => n.id));
+          return [...prev, ...(res.notifications || []).filter((n) => !seen.has(n.id))];
+        });
+      } else {
+        setNotifications(res.notifications || []);
+      }
+      setHasMoreNotifs(Boolean(res.hasMore));
       if (res.alertPrefs) {
         setAlertPrefs(res.alertPrefs);
       }
     } catch {
-      // Ignore transient poll errors
+      // Ignore transient load errors
     }
   };
 
   useEffect(() => {
     if (panel === "notif" || panel === "email") {
-      void loadNotifications().then(() => onRefresh());
+      void loadNotifications(0);
     }
-  }, [panel]);
+  }, [panel, realtimeTick]);
 
-  const loadAdmin = async (q = adQuery) => {
+  const loadAdmin = async (
+    q = adQuery,
+    limits = { gigs: adGigsLimit, pay: adPayLimit, users: adUsersLimit }
+  ) => {
     if (!user.admin) return;
     try {
       const res = await apiFetch<AdminOverviewResponse>(
-        `/api/admin/overview?q=${encodeURIComponent(q)}`
+        `/api/admin/overview?q=${encodeURIComponent(q)}&gigsLimit=${limits.gigs}&paymentsLimit=${limits.pay}&usersLimit=${limits.users}`
       );
+      const nextWaiting = res.counts.paymentsWaiting;
+      if (
+        soundEnabled &&
+        prevWaitingRef.current !== null &&
+        nextWaiting > prevWaitingRef.current
+      ) {
+        playBeepAlert();
+      }
+      prevWaitingRef.current = nextWaiting;
       setAdminData(res);
-      setAdPaynum(res.paynum || "");
+      setAdPaynum((cur) => (cur ? cur : res.paynum || ""));
+      if (res.applySettings && !adSettingsInitRef.current) {
+        adSettingsInitRef.current = true;
+        setAdBaseLimit(String(res.applySettings.baseLimit));
+        setAdWindowHours(String(res.applySettings.windowHours));
+        setAdBoostPrice(String(res.applySettings.boostPrice));
+        setAdBoostExtra(String(res.applySettings.boostExtra));
+      }
     } catch (err) {
       toast(err instanceof Error ? err.message : "Failed to load admin view");
     }
@@ -233,23 +365,13 @@ export const Panels: React.FC<PanelsProps> = ({
 
   useEffect(() => {
     if (panel === "admin" && user.admin) {
-      void loadAdmin(adQuery);
+      void loadAdmin(adQuery, {
+        gigs: adGigsLimit,
+        pay: adPayLimit,
+        users: adUsersLimit,
+      });
     }
-  }, [panel, adQuery, adTab]);
-
-  // Poll payment/notif live if viewing notifications/email alerts or admin pay tab
-  useEffect(() => {
-    const isNotifPanel = panel === "notif" || panel === "email";
-    if (!isNotifPanel && !(panel === "admin" && adTab === "pay")) return;
-    const t = setInterval(() => {
-      if (isNotifPanel) {
-        void loadNotifications();
-      } else if (panel === "admin" && user.admin) {
-        void loadAdmin(adQuery);
-      }
-    }, 4000);
-    return () => clearInterval(t);
-  }, [panel, adTab, adQuery, user.admin]);
+  }, [panel, adQuery, adTab, realtimeTick, adGigsLimit, adPayLimit, adUsersLimit]);
 
   const handleAddGigSubmit = async (regConfirmed = false) => {
     const n = nName.trim();
@@ -311,19 +433,37 @@ export const Panels: React.FC<PanelsProps> = ({
   };
 
   const handlePaySubmit = async (planType: PlanTypeId = selectedPlan) => {
+    const cleanCode = payCode.replace(/\s+/g, "").toUpperCase();
+    const cleanPhone = payPhone.trim();
+    const plan = PAYMENT_PLANS[planType];
+    const optId = `OPT-${Date.now()}`;
+    const optimisticEntry: PaymentEntry = {
+      id: optId,
+      phone: cleanPhone,
+      code: cleanCode,
+      day: TODAY,
+      st: "pending",
+      until: 0,
+      planType: plan.id,
+      amount: plan.amount,
+      cycle: plan.cycleLabel,
+    };
+
     setBusy(true);
+    setOptimisticPays((prev) => [optimisticEntry, ...prev]);
     try {
       await apiFetch("/api/payments/submit", {
         method: "POST",
-        body: JSON.stringify({ phone: payPhone, code: payCode, planType }),
+        body: JSON.stringify({ phone: cleanPhone, code: cleanCode, planType }),
       });
       setPayPhone("");
       setPayCode("");
       await onRefresh();
       toast(
-        `${PAYMENT_PLANS[planType].title} submitted. Admin must authenticate and approve it.`
+        `${plan.title} pending Admin approval — unlocks automatically once approved.`
       );
     } catch (err) {
+      setOptimisticPays((prev) => prev.filter((p) => p.id !== optId));
       toast(err instanceof Error ? err.message : "Payment submission failed");
     } finally {
       setBusy(false);
@@ -439,7 +579,7 @@ export const Panels: React.FC<PanelsProps> = ({
                   <small>
                     {paid
                       ? gigSample?.contact || ""
-                      : "🔒 Contact hidden until you pay KSh 10 today"}
+                      : `🔒 Contact hidden until you pay KSh ${WORKER_PLAN_PRICE} today`}
                   </small>
                   <br />
                   <button
@@ -502,25 +642,22 @@ export const Panels: React.FC<PanelsProps> = ({
             <button
               type="button"
               className="btn"
-              onClick={() =>
-                toast("M-Pesa isn’t connected yet. No money moves in this build.")
-              }
+              onClick={() => onSelectPanel("pay")}
             >
-              Deposit
+              🔓 Pay via M-Pesa (Worker / Business Plans)
             </button>{" "}
             <button
               type="button"
               className="btn o"
-              onClick={() =>
-                toast("M-Pesa isn’t connected yet. No money moves in this build.")
-              }
+              onClick={() => onSelectPanel("sub")}
             >
-              Withdraw
+              👑 View Plans
             </button>
           </p>
           <p style={{ color: "var(--mu)" }}>
-            M-Pesa isn’t connected in this build. Nothing here is real money;
-            balances come from a demo ledger.
+            Tasker gig payouts and account upgrades settle via M-Pesa. The
+            ledger below reflects completed gig earnings recorded in your
+            Outbox.
           </p>
           <h3>Transactions</h3>
           {state.tx.length
@@ -537,7 +674,22 @@ export const Panels: React.FC<PanelsProps> = ({
     if (panel === "sub" || panel === "pay") {
       const planList = Object.values(PAYMENT_PLANS);
       const chosenPlan = PAYMENT_PLANS[selectedPlan] || PAYMENT_PLANS.worker;
-      const myPays = payments.slice().reverse();
+      const myPays = [...optimisticPays, ...payments.slice().reverse()];
+      const copyPaynum = () => {
+        if (!mod.paynum) {
+          toast("M-Pesa number not configured yet");
+          return;
+        }
+        if (navigator.clipboard) {
+          navigator.clipboard
+            .writeText(mod.paynum)
+            .then(
+              () => toast(`Copied M-Pesa number: ${mod.paynum}`),
+              () => toast("Copy blocked")
+            );
+        }
+      };
+
       return (
         <>
           <h2>
@@ -546,71 +698,112 @@ export const Panels: React.FC<PanelsProps> = ({
               : "🔓 Pay via M-Pesa · Worker & Business Plans"}
           </h2>
           <p style={{ color: "var(--mu)", marginTop: 0 }}>
-            Gigmails has two plans: the general <b>Worker Plan</b> (KSh 10 for 12
-            hours or KSh 3,650 per annum) and the <b>Business Plan</b> (Go
-            Premium — KSh 299/month or KSh 3,588 per annum) for posting general
-            adverts as mails other than gigs. All payments and subscriptions
-            require <b>Admin authentication &amp; approval</b> before activation.
+            Pay with M-Pesa, then enter your M-Pesa confirmation code. Plans:{" "}
+            <b>Worker Plan</b> (KSh {WORKER_PLAN_PRICE} for 12 hours or KSh{" "}
+            {WORKER_ANNUAL_PRICE.toLocaleString()}/yr),{" "}
+            <b>Business Plan</b> (KSh {BUSINESS_MONTHLY_PRICE}/month or KSh{" "}
+            {BUSINESS_ANNUAL_PRICE.toLocaleString()}/yr for general advert posting), and{" "}
+            <b>Apply Boost</b> (KSh {applyQuota?.boostPrice ?? APPLY_BOOST_PRICE} for +
+            {applyQuota?.boostExtraPerPack ?? APPLY_BOOST_EXTRA} applies per{" "}
+            {applyQuota?.windowHours ?? APPLY_WINDOW_HOURS}h window). Once Admin
+            approves, your account unlocks automatically.
           </p>
+
+          <div className="grid">
+            <div className="card">
+              <b>🧰 Worker Plan</b>
+              <div>
+                Status:{" "}
+                {paid ? (
+                  <span className="st green">
+                    ● ACTIVE{" "}
+                    {user.admin
+                      ? "(admin)"
+                      : `· ${formatCountdown(accUntil, nowTick)} left (until ${new Date(accUntil).toLocaleString()})`}
+                  </span>
+                ) : (
+                  <span className="st grey">● STANDARD (KSh {WORKER_PLAN_PRICE} to reply)</span>
+                )}
+              </div>
+              <small style={{ color: "var(--mu)" }}>
+                General plan: KSh {WORKER_PLAN_PRICE} unlocks tasker replies &amp; contacts for
+                12h (or KSh {WORKER_ANNUAL_PRICE.toLocaleString()}/yr).
+              </small>
+            </div>
+            <div className="card">
+              <b>📢 Business Plan (Go Premium)</b>
+              <div>
+                Status:{" "}
+                {businessActive ? (
+                  <span className="st green">
+                    ● ACTIVE{" "}
+                    {user.admin
+                      ? "(admin)"
+                      : subUntil > 0
+                      ? `· ${formatCountdown(subUntil, nowTick)} left (until ${new Date(subUntil).toLocaleString()})`
+                      : `(${subPlan})`}
+                  </span>
+                ) : (
+                  <span className="st grey">● NOT ACTIVE</span>
+                )}
+              </div>
+              <small style={{ color: "var(--mu)" }}>
+                KSh {BUSINESS_MONTHLY_PRICE}/month (or KSh {BUSINESS_ANNUAL_PRICE.toLocaleString()}/yr)
+                unlocks posting general adverts as mails publicly across categories.
+              </small>
+              {businessActive && (
+                <div style={{ marginTop: "8px" }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => onOpenComposePrefill({ kind: "advert" })}
+                  >
+                    📢 Post General Advert Mail
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="card">
+              <b>⚡ Daily Applications Quota</b>
+              <div>
+                {applyQuota?.unlimited || user.admin ? (
+                  <span className="st green">● UNLIMITED (Admin)</span>
+                ) : applyQuota ? (
+                  <span className={`st ${applyQuota.remaining > 0 ? "green" : "red"}`}>
+                    Applications today: {applyQuota.used}/{applyQuota.limit}
+                  </span>
+                ) : (
+                  <span className="st grey">
+                    {APPLY_BASE_LIMIT} applies / {APPLY_WINDOW_HOURS}h
+                  </span>
+                )}
+              </div>
+              <small style={{ color: "var(--mu)", display: "block", marginTop: "4px" }}>
+                {applyQuota && !applyQuota.unlimited && !user.admin
+                  ? `${applyQuota.remaining} remaining · resets ${formatNairobiTime(applyQuota.resetsAt)}.`
+                  : `Standard limit: ${APPLY_BASE_LIMIT} applications per ${APPLY_WINDOW_HOURS} hours.`}
+              </small>
+              {!user.admin && (
+                <div style={{ marginTop: "8px" }}>
+                  <button
+                    type="button"
+                    className="pill"
+                    onClick={() => {
+                      explicitPlanRef.current = true;
+                      setSelectedPlan("apply_boost");
+                      onSelectPanel("pay");
+                    }}
+                  >
+                    ⚡ Boost +{applyQuota?.boostExtraPerPack ?? APPLY_BOOST_EXTRA} applies · KSh{" "}
+                    {applyQuota?.boostPrice ?? APPLY_BOOST_PRICE}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
 
           {panel === "sub" ? (
             <>
-              <div className="grid">
-                <div className="card">
-                  <b>🧰 Worker Plan</b>
-                  <div>
-                    Status:{" "}
-                    {paid ? (
-                      <span className="st green">
-                        ● ACTIVE{" "}
-                        {user.admin
-                          ? "(admin)"
-                          : `until ${new Date(accUntil).toLocaleString()}`}
-                      </span>
-                    ) : (
-                      <span className="st grey">● STANDARD (10 bob to reply)</span>
-                    )}
-                  </div>
-                  <small style={{ color: "var(--mu)" }}>
-                    General plan: KSh 10 unlocks tasker replies &amp; contacts for
-                    12h (or KSh 3,650/yr).
-                  </small>
-                </div>
-                <div className="card">
-                  <b>📢 Business Plan (Go Premium)</b>
-                  <div>
-                    Status:{" "}
-                    {businessActive ? (
-                      <span className="st green">
-                        ● ACTIVE{" "}
-                        {user.admin
-                          ? "(admin)"
-                          : subUntil > 0
-                          ? `until ${new Date(subUntil).toLocaleString()}`
-                          : `(${subPlan})`}
-                      </span>
-                    ) : (
-                      <span className="st grey">● NOT ACTIVE</span>
-                    )}
-                  </div>
-                  <small style={{ color: "var(--mu)" }}>
-                    KSh 299/month (or KSh 3,588/yr) unlocks posting general
-                    adverts as mails publicly across categories.
-                  </small>
-                  {businessActive && (
-                    <div style={{ marginTop: "8px" }}>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => onOpenComposePrefill({ kind: "advert" })}
-                      >
-                        📢 Post General Advert Mail
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-
               <h3>Choose a plan to proceed to Pay</h3>
               <div className="grid">
                 {planList.map((pl) => (
@@ -658,7 +851,7 @@ export const Panels: React.FC<PanelsProps> = ({
                   gap: "6px",
                   flexWrap: "wrap",
                   alignItems: "center",
-                  marginBottom: "10px",
+                  margin: "10px 0",
                 }}
               >
                 <button
@@ -686,11 +879,19 @@ export const Panels: React.FC<PanelsProps> = ({
                   {chosenPlan.cycleLabel})
                 </b>
                 <p>
-                  Send <b>KSh {chosenPlan.amount.toLocaleString()}</b> to:{" "}
-                  <b>{mod.paynum || "(M-Pesa number not configured yet)"}</b>.
-                  Then submit your M-Pesa phone and 10-character confirmation
-                  code below. An admin will authenticate and approve or decline
-                  it to activate your plan.
+                  Pay with M-Pesa, then enter your M-Pesa confirmation code.
+                  Send <b>KSh {chosenPlan.amount.toLocaleString()}</b> to M-Pesa
+                  number:{" "}
+                  <b>{mod.paynum || "(M-Pesa number not configured yet)"}</b>{" "}
+                  {mod.paynum && (
+                    <button
+                      type="button"
+                      className="copy-btn"
+                      onClick={copyPaynum}
+                    >
+                      📋 Copy
+                    </button>
+                  )}
                 </p>
                 <input
                   id="pp"
@@ -702,9 +903,12 @@ export const Panels: React.FC<PanelsProps> = ({
                 <input
                   id="pc"
                   placeholder="M-Pesa confirmation code (10 characters)"
-                  style={IN_STYLE}
+                  style={{ ...IN_STYLE, textTransform: "uppercase", letterSpacing: "0.5px" }}
+                  maxLength={12}
                   value={payCode}
-                  onChange={(e) => setPayCode(e.target.value)}
+                  onChange={(e) =>
+                    setPayCode(e.target.value.replace(/\s+/g, "").toUpperCase())
+                  }
                 />
                 <button
                   type="button"
@@ -712,13 +916,13 @@ export const Panels: React.FC<PanelsProps> = ({
                   disabled={busy}
                   onClick={() => void handlePaySubmit(chosenPlan.id)}
                 >
-                  Submit {mon(chosenPlan.amount)} payment for Admin authentication
+                  Submit {mon(chosenPlan.amount)} M-Pesa payment
                 </button>
               </div>
             </>
           )}
 
-          <h3>Your payment &amp; subscription requests</h3>
+          <h3>Your M-Pesa payment &amp; subscription requests</h3>
           {myPays.length
             ? myPays.map((p) => {
                 const pInfo =
@@ -739,7 +943,7 @@ export const Panels: React.FC<PanelsProps> = ({
                             : "var(--o)",
                       }}
                     >
-                      {p.st.toUpperCase()}
+                      {p.st === "pending" ? "PENDING APPROVAL" : p.st.toUpperCase()}
                     </b>
                     {p.st === "approved" && p.until > 0 && (
                       <small style={{ color: "var(--mu)" }}>
@@ -1268,8 +1472,19 @@ export const Panels: React.FC<PanelsProps> = ({
                     marginTop: "6px",
                   }}
                 >
-                  {CATS.map(([catName, emoji]) => {
-                    const checked = alertPrefs.categories.includes(catName);
+                  {[
+                    ...CATS.map(([catName, emoji]) => [catName, emoji] as const),
+                    ...(mod.types || [])
+                      .filter(
+                        (t) =>
+                          t.n &&
+                          !CATS.some((c) => categoryMatchesExact(c[0], t.n))
+                      )
+                      .map((t) => [t.n, "✨"] as const),
+                  ].map(([catName, emoji]) => {
+                    const checked = alertPrefs.categories.some((c) =>
+                      categoryMatchesExact(c, catName)
+                    );
                     return (
                       <label key={catName} style={{ fontSize: "13px" }}>
                         <input
@@ -1279,8 +1494,14 @@ export const Panels: React.FC<PanelsProps> = ({
                             setAlertPrefs((prev) => ({
                               ...prev,
                               categories: e.target.checked
-                                ? [...prev.categories, catName]
-                                : prev.categories.filter((c) => c !== catName),
+                                ? prev.categories.some((c) =>
+                                    categoryMatchesExact(c, catName)
+                                  )
+                                  ? prev.categories
+                                  : [...prev.categories, catName]
+                                : prev.categories.filter(
+                                    (c) => !categoryMatchesExact(c, catName)
+                                  ),
                             }))
                           }
                         />{" "}
@@ -1394,6 +1615,18 @@ export const Panels: React.FC<PanelsProps> = ({
               status change emails appear here.
             </div>
           )}
+          {notifTab !== "prefs" && hasMoreNotifs && (
+            <div style={{ marginTop: "8px" }}>
+              <button
+                type="button"
+                className="pill"
+                disabled={busy}
+                onClick={() => void loadNotifications(notifications.length)}
+              >
+                Load older alerts
+              </button>
+            </div>
+          )}
         </>
       );
     }
@@ -1411,6 +1644,40 @@ export const Panels: React.FC<PanelsProps> = ({
         ["pay", "Payments"],
         ["set", "Settings"],
       ];
+
+      const decideAdminPayment = async (payId: string, decision: "ok" | "no") => {
+        const nextStatus = decision === "ok" ? "approved" : "declined";
+        const prevSnapshot = adminData;
+        setAdminData((cur) => {
+          if (!cur) return cur;
+          return {
+            ...cur,
+            counts: {
+              ...cur.counts,
+              paymentsWaiting: Math.max(0, cur.counts.paymentsWaiting - 1),
+            },
+            payments: cur.payments.map((item) =>
+              item.id === payId ? { ...item, st: nextStatus } : item
+            ),
+          };
+        });
+        try {
+          await apiFetch(
+            `/api/admin/payments/${encodeURIComponent(payId)}/decide`,
+            {
+              method: "POST",
+              body: JSON.stringify({ decision }),
+            }
+          );
+          toast(decision === "ok" ? "Payment approved & activated" : "Payment declined");
+          await loadAdmin();
+          await onRefresh();
+        } catch (err) {
+          setAdminData(prevSnapshot);
+          toast(err instanceof Error ? err.message : "Could not update payment");
+        }
+      };
+
       return (
         <>
           <h2>🛡️ Admin · moderation</h2>
@@ -1418,16 +1685,34 @@ export const Panels: React.FC<PanelsProps> = ({
             {counts.removed} gigs removed · {counts.typesWaiting} gig types
             waiting · {counts.paymentsWaiting} payments waiting
           </p>
-          {tabs.map(([k, label]) => (
+          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
+            {tabs.map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                className={`pill tab ${adTab === k ? "on" : ""}`}
+                onClick={() => setAdTab(k)}
+              >
+                {label}
+                {k === "pay" && counts.paymentsWaiting > 0 && (
+                  <span className="badge-cnt">{counts.paymentsWaiting}</span>
+                )}
+              </button>
+            ))}
             <button
-              key={k}
               type="button"
-              className={`pill tab ${adTab === k ? "on" : ""}`}
-              onClick={() => setAdTab(k)}
+              className={`pill ${soundEnabled ? "on" : ""}`}
+              style={soundEnabled ? { borderColor: "var(--g)", color: "var(--g)" } : undefined}
+              onClick={() => {
+                const next = !soundEnabled;
+                setSoundEnabled(next);
+                if (next) playBeepAlert();
+              }}
+              title="Play a soft chime when a new payment arrives"
             >
-              {label}
+              {soundEnabled ? "🔔 Sound alerts ON" : "🔕 Sound alerts"}
             </button>
-          ))}
+          </div>
           <div style={{ marginTop: "8px" }}>
             {adTab === "gigs" && (
               <>
@@ -1439,7 +1724,7 @@ export const Panels: React.FC<PanelsProps> = ({
                   onChange={(e) => setAdQuery(e.target.value)}
                 />
                 <small>
-                  Showing up to 60. Removed gigs disappear for all users.
+                  Showing {(adminData?.gigs || []).length} gigs. Removed gigs disappear for all users.
                 </small>
                 {(adminData?.gigs || []).map((g) => {
                   const isRemoved = (adminData?.removedIds || []).includes(g.id);
@@ -1482,6 +1767,15 @@ export const Panels: React.FC<PanelsProps> = ({
                     </div>
                   );
                 })}
+                {adminData?.hasMoreGigs && (
+                  <button
+                    type="button"
+                    className="pill"
+                    onClick={() => setAdGigsLimit((n) => n + 40)}
+                  >
+                    Load more gigs
+                  </button>
+                )}
               </>
             )}
 
@@ -1530,91 +1824,103 @@ export const Panels: React.FC<PanelsProps> = ({
                   ))
                 : "No gig-type submissions yet.")}
 
-            {adTab === "users" &&
-              ((adminData?.users || []).length
-                ? adminData!.users.map((u) => (
-                    <div key={u.email} className="card">
-                      <b>{u.name}</b> · {u.email} · {u.gender || "–"} · Plan:{" "}
-                      <b>{u.subPlan || "Worker"}</b>
-                      {u.businessActive && " 📢"} · Worker reply access:{" "}
-                      {u.accessToday ? "✅" : "🔒"}{" "}
-                      {u.suspended && (
-                        <span className="st red">SUSPENDED</span>
-                      )}
-                      <br />
-                      <button
-                        type="button"
-                        className="pill"
-                        onClick={async () => {
-                          await apiFetch("/api/admin/users/toggle-suspend", {
-                            method: "POST",
-                            body: JSON.stringify({ email: u.email }),
-                          });
-                          await loadAdmin();
-                        }}
-                      >
-                        {u.suspended ? "Reinstate" : "Suspend"}
-                      </button>
-                    </div>
-                  ))
-                : "No accounts yet.")}
-
-            {adTab === "pay" &&
-              ((adminData?.payments || []).length
-                ? adminData!.payments.map((p) => {
-                    const pInfo =
-                      p.planType && p.planType in PAYMENT_PLANS
-                        ? PAYMENT_PLANS[p.planType as PlanTypeId]
-                        : PAYMENT_PLANS.worker;
-                    return (
-                      <div key={p.id} className="card">
-                        {p.day} · <b>{p.email}</b> · <b>{pInfo.title}</b> (
-                        {p.cycle || pInfo.cycleLabel}) ·{" "}
-                        {mon(p.amount || pInfo.amount)} · {p.phone || "–"} · code{" "}
-                        <b>{p.code}</b> · <b>{p.st.toUpperCase()}</b>
-                        {p.st === "pending" && (
-                          <>
-                            {" "}
-                            <button
-                              type="button"
-                              className="btn"
-                              onClick={async () => {
-                                await apiFetch(
-                                  `/api/admin/payments/${encodeURIComponent(p.id)}/decide`,
-                                  {
-                                    method: "POST",
-                                    body: JSON.stringify({ decision: "ok" }),
-                                  }
-                                );
-                                await loadAdmin();
-                                await onRefresh();
-                              }}
-                            >
-                              Authenticate &amp; Approve
-                            </button>{" "}
-                            <button
-                              type="button"
-                              className="btn o"
-                              onClick={async () => {
-                                await apiFetch(
-                                  `/api/admin/payments/${encodeURIComponent(p.id)}/decide`,
-                                  {
-                                    method: "POST",
-                                    body: JSON.stringify({ decision: "no" }),
-                                  }
-                                );
-                                await loadAdmin();
-                                await onRefresh();
-                              }}
-                            >
-                              Decline
-                            </button>
-                          </>
+            {adTab === "users" && (
+              <>
+                {(adminData?.users || []).length
+                  ? adminData!.users.map((u) => (
+                      <div key={u.email} className="card">
+                        <b>{u.name}</b> · {u.email} · {u.gender || "–"} · Plan:{" "}
+                        <b>{u.subPlan || "Worker"}</b>
+                        {u.businessActive && " 📢"} · Worker reply access:{" "}
+                        {u.accessToday ? "✅" : "🔒"}{" "}
+                        {u.suspended && (
+                          <span className="st red">SUSPENDED</span>
                         )}
+                        <br />
+                        <button
+                          type="button"
+                          className="pill"
+                          onClick={async () => {
+                            await apiFetch("/api/admin/users/toggle-suspend", {
+                              method: "POST",
+                              body: JSON.stringify({ email: u.email }),
+                            });
+                            await loadAdmin();
+                          }}
+                        >
+                          {u.suspended ? "Reinstate" : "Suspend"}
+                        </button>
                       </div>
-                    );
-                  })
-                : "No payment requests yet.")}
+                    ))
+                  : "No accounts yet."}
+                {adminData?.hasMoreUsers && (
+                  <button
+                    type="button"
+                    className="pill"
+                    onClick={() => setAdUsersLimit((n) => n + 50)}
+                  >
+                    Load more users
+                  </button>
+                )}
+              </>
+            )}
+
+            {adTab === "pay" && (
+              <>
+                {(adminData?.payments || []).length
+                  ? adminData!.payments.map((p) => {
+                      const pInfo =
+                        p.planType && p.planType in PAYMENT_PLANS
+                          ? PAYMENT_PLANS[p.planType as PlanTypeId]
+                          : PAYMENT_PLANS.worker;
+                      return (
+                        <div
+                          key={p.id}
+                          className="card"
+                          style={
+                            p.st === "pending"
+                              ? { borderColor: "var(--o)", background: "var(--ol)" }
+                              : undefined
+                          }
+                        >
+                          {p.day} · <b>{p.email}</b> · <b>{pInfo.title}</b> (
+                          {p.cycle || pInfo.cycleLabel}) ·{" "}
+                          {mon(p.amount || pInfo.amount)} · {p.phone || "–"} · code{" "}
+                          <b>{p.code}</b> · <b>{p.st.toUpperCase()}</b>
+                          {p.st === "pending" && (
+                            <>
+                              {" "}
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={() => void decideAdminPayment(p.id, "ok")}
+                              >
+                                Authenticate &amp; Approve
+                              </button>{" "}
+                              <button
+                                type="button"
+                                className="btn o"
+                                onClick={() => void decideAdminPayment(p.id, "no")}
+                              >
+                                Decline
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })
+                  : "No payment requests yet."}
+                {adminData?.hasMorePayments && (
+                  <button
+                    type="button"
+                    className="pill"
+                    onClick={() => setAdPayLimit((n) => n + 50)}
+                  >
+                    Load more payments
+                  </button>
+                )}
+              </>
+            )}
 
             {adTab === "set" && (
               <>
@@ -1622,16 +1928,22 @@ export const Panels: React.FC<PanelsProps> = ({
                   <b>Pricing &amp; Admin Authentication Rules</b>
                   <ul style={{ margin: "6px 0", paddingLeft: "18px" }}>
                     <li>
-                      <b>Worker Plan:</b> KSh 10 for 12 hours (or KSh 3,650 per
-                      annum) — unlocks replies to task owners &amp; contacts.
+                      <b>Worker Plan:</b> KSh {WORKER_PLAN_PRICE} for 12 hours (or KSh{" "}
+                      {WORKER_ANNUAL_PRICE.toLocaleString()} per annum) — unlocks replies to
+                      task owners &amp; contacts.
                     </li>
                     <li>
-                      <b>Business Plan (Go Premium):</b> KSh 299/month (or KSh
-                      3,588 per annum) — unlocks posting general adverts as mails
-                      (other than gigs) publicly across categories.
+                      <b>Business Plan (Go Premium):</b> KSh {BUSINESS_MONTHLY_PRICE}/month
+                      (or KSh {BUSINESS_ANNUAL_PRICE.toLocaleString()} per annum) — unlocks
+                      posting general adverts as mails (other than gigs) publicly across
+                      categories.
                     </li>
                     <li>
-                      All payments and subscriptions go through Admin
+                      <b>Apply Boost:</b> KSh {APPLY_BOOST_PRICE} unlocks +{APPLY_BOOST_EXTRA}{" "}
+                      extra gig applications for {APPLY_WINDOW_HOURS} hours.
+                    </li>
+                    <li>
+                      All M-Pesa payments and subscriptions go through Admin
                       authentication before activation.
                     </li>
                   </ul>
@@ -1642,7 +1954,7 @@ export const Panels: React.FC<PanelsProps> = ({
                     id="adn"
                     value={adPaynum}
                     onChange={(e) => setAdPaynum(e.target.value)}
-                    placeholder="Till / Paybill / phone"
+                    placeholder="M-Pesa Till or phone number"
                     style={IN_STYLE}
                   />
                   <button
@@ -1661,13 +1973,174 @@ export const Panels: React.FC<PanelsProps> = ({
                   </button>
                 </div>
                 <div className="card">
+                  <b>⚡ Daily Application Limit &amp; M-Pesa Boost</b>
+                  <div className="grid" style={{ marginTop: "6px" }}>
+                    <label style={{ fontSize: "12px" }}>
+                      Base applies per window
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        style={IN_STYLE}
+                        value={adBaseLimit}
+                        onChange={(e) => setAdBaseLimit(e.target.value)}
+                      />
+                    </label>
+                    <label style={{ fontSize: "12px" }}>
+                      Window (hours)
+                      <input
+                        type="number"
+                        min={1}
+                        max={168}
+                        style={IN_STYLE}
+                        value={adWindowHours}
+                        onChange={(e) => setAdWindowHours(e.target.value)}
+                      />
+                    </label>
+                    <label style={{ fontSize: "12px" }}>
+                      Boost price (KSh)
+                      <input
+                        type="number"
+                        min={1}
+                        max={10000}
+                        style={IN_STYLE}
+                        value={adBoostPrice}
+                        onChange={(e) => setAdBoostPrice(e.target.value)}
+                      />
+                    </label>
+                    <label style={{ fontSize: "12px" }}>
+                      Boost extra applies
+                      <input
+                        type="number"
+                        min={1}
+                        max={200}
+                        style={IN_STYLE}
+                        value={adBoostExtra}
+                        onChange={(e) => setAdBoostExtra(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={async () => {
+                      await apiFetch("/api/admin/settings", {
+                        method: "POST",
+                        body: JSON.stringify({
+                          applyBaseLimit: Number(adBaseLimit) || APPLY_BASE_LIMIT,
+                          applyWindowHours: Number(adWindowHours) || APPLY_WINDOW_HOURS,
+                          applyBoostPrice: Number(adBoostPrice) || APPLY_BOOST_PRICE,
+                          applyBoostExtra: Number(adBoostExtra) || APPLY_BOOST_EXTRA,
+                        }),
+                      });
+                      await loadAdmin();
+                      await onRefresh();
+                      toast("Apply limit settings updated");
+                    }}
+                  >
+                    Save Apply Quota Settings
+                  </button>
+                </div>
+                <div className="card">
+                  <b>🛡️ Firewall &amp; Blocked IPs</b>
+                  <p style={{ margin: "4px 0", color: "var(--mu)", fontSize: "12px" }}>
+                    Scanner traps and repeated auth-abuse IPs are automatically blocked with
+                    exponential backoff. Block or unblock an IP below:
+                  </p>
+                  <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginBottom: "8px" }}>
+                    <input
+                      placeholder="IP address (e.g. 203.0.113.5)"
+                      style={{ ...IN_STYLE, flex: "1 1 170px", margin: 0 }}
+                      value={blockIpInput}
+                      onChange={(e) => setBlockIpInput(e.target.value)}
+                    />
+                    <input
+                      placeholder="Reason (optional)"
+                      style={{ ...IN_STYLE, flex: "1 1 180px", margin: 0 }}
+                      value={blockReasonInput}
+                      onChange={(e) => setBlockReasonInput(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn o"
+                      onClick={async () => {
+                        const ip = blockIpInput.trim();
+                        if (!ip) {
+                          toast("Enter an IP address");
+                          return;
+                        }
+                        await apiFetch("/api/admin/blocked-ips/block", {
+                          method: "POST",
+                          body: JSON.stringify({ ip, reason: blockReasonInput.trim() }),
+                        });
+                        setBlockIpInput("");
+                        setBlockReasonInput("");
+                        await loadAdmin();
+                        toast(`Blocked ${ip}`);
+                      }}
+                    >
+                      Block IP
+                    </button>
+                  </div>
+                  {(adminData?.blockedIps || []).length > 0 ? (
+                    <div className="tbl-scroll">
+                      <table className="ad-tbl">
+                        <thead>
+                          <tr>
+                            <th>IP</th>
+                            <th>Reason</th>
+                            <th>Strikes</th>
+                            <th>Until</th>
+                            <th>Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(adminData?.blockedIps || []).map((b) => (
+                            <tr key={b.ip}>
+                              <td>
+                                <b>{b.ip}</b>
+                                {b.manual ? " (manual)" : ""}
+                              </td>
+                              <td>{b.reason || "Scanner / rate abuse"}</td>
+                              <td>{b.strikes}</td>
+                              <td>
+                                {b.blockedUntil > Date.now()
+                                  ? formatNairobiTime(b.blockedUntil)
+                                  : "Expired"}
+                              </td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="pill"
+                                  onClick={async () => {
+                                    await apiFetch("/api/admin/blocked-ips/unblock", {
+                                      method: "POST",
+                                      body: JSON.stringify({ ip: b.ip }),
+                                    });
+                                    await loadAdmin();
+                                    toast(`Unblocked ${b.ip}`);
+                                  }}
+                                >
+                                  Unblock
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <small style={{ color: "var(--mu)" }}>No blocked IPs recorded.</small>
+                  )}
+                </div>
+                <div className="card">
                   <b>Global storage enforcement (Cloudflare Free Tier)</b>
                   <p style={{ margin: "4px 0", color: "var(--mu)" }}>
                     <b>Spam:</b> Automatically cleaned globally from all Spam
                     boxes within <b>3 hours</b>.<br />
                     <b>All other messages &amp; GigMails:</b> Inbox, Outbox,
                     Drafts, Replies, and Trash are hard-deleted after{" "}
-                    <b>45 days</b> to keep storage light.
+                    <b>{MAIL_RETENTION_DAYS} days</b> to keep storage light.
                     {adminData?.lastPurge &&
                       ` Last purge (${new Date(adminData.lastPurge.ranAt).toLocaleString()}): ${adminData.lastPurge.purgedSpam ?? 0} spam, ${adminData.lastPurge.purgedGigs} gigs, ${adminData.lastPurge.purgedDrafts ?? 0} drafts, ${adminData.lastPurge.purgedMessages ?? 0} messages removed.`}
                   </p>
@@ -1685,7 +2158,7 @@ export const Panels: React.FC<PanelsProps> = ({
                       );
                     }}
                   >
-                    Run 3h Spam &amp; 45-day cleanup now
+                    Run 3h Spam &amp; {MAIL_RETENTION_DAYS}-day cleanup now
                   </button>
                 </div>
               </>
@@ -1711,6 +2184,71 @@ export const Panels: React.FC<PanelsProps> = ({
             Tasker (finds gigs; can also post offers and reverse gigs) &amp;
             Task Owner (posts tasks publicly with Compose)
           </div>
+          {!user.admin && (
+            <div className="card">
+              <b>🔑 Change password</b>
+              <p style={{ margin: "4px 0", color: "var(--mu)", fontSize: "12px" }}>
+                Updating your password signs out all other active sessions automatically.
+              </p>
+              <input
+                type="password"
+                placeholder="Current password"
+                style={IN_STYLE}
+                value={curPw}
+                onChange={(e) => setCurPw(e.target.value)}
+              />
+              <input
+                type="password"
+                placeholder="New password (8+ chars, letter & number)"
+                style={IN_STYLE}
+                value={newPw}
+                onChange={(e) => setNewPw(e.target.value)}
+              />
+              <input
+                type="password"
+                placeholder="Confirm new password"
+                style={IN_STYLE}
+                value={confPw}
+                onChange={(e) => setConfPw(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const res = await apiFetch<{ ok: boolean; token: string }>(
+                      "/api/auth/change-password",
+                      {
+                        method: "POST",
+                        body: JSON.stringify({
+                          currentPassword: curPw,
+                          newPassword: newPw,
+                          confirm: confPw,
+                        }),
+                      }
+                    );
+                    if (res.token) setAuthToken(res.token);
+                    setCurPw("");
+                    setNewPw("");
+                    setConfPw("");
+                    toast("Password updated & other sessions signed out");
+                  } catch (err) {
+                    toast(
+                      err instanceof Error
+                        ? err.message
+                        : "Could not change password"
+                    );
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Update password
+              </button>
+            </div>
+          )}
           <button
             type="button"
             className="btn"
@@ -1730,7 +2268,7 @@ export const Panels: React.FC<PanelsProps> = ({
         ],
         [
           "What plans exist on Gigmails?",
-          "There are two plans: Worker Plan (KSh 10 for 12 hours or KSh 3,650 per annum) to unlock tasker replies & contacts, and Business Plan (Go Premium — KSh 299/month or KSh 3,588 per annum) to post general adverts as mails (other than gigs). Admin authenticates and approves all payments before activation.",
+          `There are two main plans plus Apply Boost: Worker Plan (KSh ${WORKER_PLAN_PRICE} for 12 hours or KSh ${WORKER_ANNUAL_PRICE.toLocaleString()} per annum) to unlock tasker replies & contacts, Business Plan (Go Premium — KSh ${BUSINESS_MONTHLY_PRICE}/month or KSh ${BUSINESS_ANNUAL_PRICE.toLocaleString()} per annum) to post general adverts as mails (other than gigs), and Apply Boost (KSh ${APPLY_BOOST_PRICE} for +${APPLY_BOOST_EXTRA} applies per ${APPLY_WINDOW_HOURS}h). Admin authenticates and approves all M-Pesa payments before activation.`,
         ],
         [
           "What is public vs private?",
@@ -1738,7 +2276,7 @@ export const Panels: React.FC<PanelsProps> = ({
         ],
         [
           "When are Spam and older messages removed?",
-          "Spam is cleaned globally within 3 hours. All other messages (Inbox, Outbox, Drafts, Trash, and GigMails) are automatically deleted after 45 days.",
+          `Spam is cleaned globally within 3 hours. All other messages (Inbox, Outbox, Drafts, Trash, and GigMails) are automatically deleted after ${MAIL_RETENTION_DAYS} days.`,
         ],
         [
           "Why is a gig FULL?",
@@ -1930,3 +2468,5 @@ export const Panels: React.FC<PanelsProps> = ({
     </>
   );
 };
+
+export default Panels;

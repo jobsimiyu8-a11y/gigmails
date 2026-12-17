@@ -7,31 +7,58 @@ import {
   CAT2,
   DOM,
   GIGMAILS_INBOX,
+  MAIL_RETENTION_DAYS,
   PAYMENT_PLANS,
   PROH,
   REG,
   ST,
+  WORKER_PLAN_PRICE,
+  categoryMatchesExact,
   formatNairobiTime,
   getGigOwnerAddress,
   getToday,
+  hasUpfrontFeeScam,
   isGigOrJobRelated,
   isPro,
+  resolveExactCategory,
   type GigRecord,
   type PlanTypeId,
 } from "../src/shared/gigmailsData.ts";
 import {
+  consumeRateLimit,
   constantTimeEqual,
   db,
   deleteGigCascade,
+  getActiveIpBlock,
+  getApprovedCustomTypesCached,
+  getApplySettingsCached,
+  getCachedSession,
+  getNextAlarmTimestamp,
+  getPaynumCached,
+  getRemovedGigIdsCached,
+  getUnreadNotificationCountCached,
+  getUserApplyQuota,
+  getVerifiedEmployersCached,
   hashPassword,
   hashToken,
-  processScheduledAndSnoozed,
+  invalidateApplySettingsCache,
+  invalidateApprovedTypesCache,
+  invalidatePaynumCache,
+  invalidateRemovedGigIdsCache,
+  invalidateSessionByToken,
+  invalidateSessionsByEmail,
+  invalidateUnreadCountCache,
+  invalidateVerifiedEmployersCache,
   purgeExpiredGigs,
   randomHex,
+  recordIpStrike,
+  revokeUserSessions,
   runTransaction,
+  setCachedSession,
   verifyPassword,
   type AppEnv,
 } from "./db.ts";
+import { applySecurityHeaders, isScannerPath } from "./security.ts";
 
 interface AuthedUser {
   email: string;
@@ -50,6 +77,25 @@ type AppHonoEnv = {
 };
 
 type AppContext = Context<AppHonoEnv>;
+
+export type PublishTarget =
+  | { type: "all" }
+  | { type: "admins" }
+  | { type: "user"; email: string }
+  | { type: "users"; emails: string[] };
+
+export interface RealtimeEvent {
+  type: string;
+  ts?: number;
+  [key: string]: unknown;
+}
+
+export interface RealtimeHooks {
+  wsSupported?: boolean;
+  publish?: (target: PublishTarget, event: RealtimeEvent) => void;
+  scheduleAlarm?: (ts: number | null) => void;
+  disconnectUser?: (email: string) => void;
+}
 
 function getClientIp(c: Context): string {
   const cfIp = c.req.header("cf-connecting-ip");
@@ -73,12 +119,19 @@ async function readJsonBody(c: Context): Promise<Record<string, unknown>> {
 
 function sanitizeText(val: unknown, maxLen = 2000): string {
   if (typeof val !== "string") return "";
-  return val.trim().slice(0, maxLen);
+  return val
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
+    .normalize("NFC")
+    .trim()
+    .slice(0, maxLen);
 }
 
 function screenContent(text: string, regConfirmed = false): string {
   if (PROH.test(text)) {
     return "Blocked: this matches a prohibited gig type. See More ▸ Prohibited gigs.";
+  }
+  if (hasUpfrontFeeScam(text)) {
+    return "Blocked: upfront, registration, visa or processing fees from job seekers are not allowed on GigMails.";
   }
   if (REG.test(text) && !regConfirmed) {
     return "REG_CONFIRM_REQUIRED";
@@ -111,7 +164,7 @@ function isBusinessActive(email: string, isAdmin: boolean): { active: boolean; u
   return { active, until };
 }
 
-async function createSession(email: string): Promise<string> {
+async function createSession(email: string, userMeta?: { name: string; gender: string; admin: boolean }): Promise<string> {
   const token = randomHex(32);
   const tokenHash = await hashToken(token);
   const now = Date.now();
@@ -119,7 +172,46 @@ async function createSession(email: string): Promise<string> {
   db.prepare(
     "INSERT INTO sessions (token_hash, user_email, expires_at, created_at) VALUES (?, ?, ?, ?)"
   ).run(tokenHash, email, expiresAt, now);
+  if (userMeta) {
+    setCachedSession(tokenHash, {
+      email,
+      name: userMeta.name,
+      gender: userMeta.gender,
+      admin: userMeta.admin,
+      expiresAt,
+    });
+  }
   return token;
+}
+
+export async function consumeWsTicket(
+  ticket: string
+): Promise<{ email: string; admin: boolean } | null> {
+  if (!ticket || !/^[a-f0-9]{32,128}$/i.test(ticket)) {
+    return null;
+  }
+  const ticketHash = await hashToken(ticket);
+  const now = Date.now();
+  const row = db
+    .prepare(
+      `SELECT t.user_email, t.is_admin, u.suspended
+       FROM ws_tickets t
+       JOIN users u ON u.email = t.user_email
+       WHERE t.ticket_hash = ? AND t.expires_at > ?`
+    )
+    .get(ticketHash, now) as
+    | { user_email: string; is_admin: number; suspended: number }
+    | undefined;
+
+  db.prepare("DELETE FROM ws_tickets WHERE ticket_hash = ?").run(ticketHash);
+
+  if (!row || row.suspended) {
+    return null;
+  }
+  return {
+    email: row.user_email,
+    admin: row.is_admin === 1 && row.user_email === ADM,
+  };
 }
 
 interface AlertPrefs {
@@ -189,6 +281,7 @@ function notifyUser(toEmail: string, text: string, opts: NotifyOptions = {}): bo
     text.slice(0, 1000),
     opts.createdAt || Date.now()
   );
+  invalidateUnreadCountCache(toEmail);
   return true;
 }
 
@@ -213,7 +306,10 @@ function gigMatchesUserAlert(
   if (prefs.minPay > 0 && gig.pay < prefs.minPay) {
     return { matched: false, reason: "" };
   }
-  if (prefs.categories.length > 0 && !prefs.categories.includes(gig.cat)) {
+  const matchedCategory =
+    prefs.categories.length === 0 ||
+    prefs.categories.some((c) => categoryMatchesExact(c, gig.cat));
+  if (!matchedCategory) {
     return { matched: false, reason: "" };
   }
   const locKeys: ("country" | "county" | "town" | "estate")[] = [
@@ -229,7 +325,9 @@ function gigMatchesUserAlert(
     }
   }
   const reasons: string[] = [];
-  if (prefs.categories.includes(gig.cat)) reasons.push(`Category: ${gig.cat}`);
+  if (prefs.categories.some((c) => categoryMatchesExact(c, gig.cat))) {
+    reasons.push(`Category: ${gig.cat}`);
+  }
   if (prefs.minPay > 0) reasons.push(`Pay >= KSh ${prefs.minPay.toLocaleString()}`);
   const activeLoc = locKeys.map((k) => locFilter[k]).filter(Boolean).join(", ");
   if (activeLoc) reasons.push(`Area: ${activeLoc}`);
@@ -252,7 +350,7 @@ function gigMatchesUserAlert(
   };
 }
 
-function notifyMatchingUsersForGig(gig: {
+type MatchGigPayload = {
   id: string;
   owner_email: string;
   title: string;
@@ -269,25 +367,44 @@ function notifyMatchingUsersForGig(gig: {
   skills: string;
   publish_status?: string;
   spam_routed?: number;
-}): number {
-  if (gig.publish_status && gig.publish_status !== "published") return 0;
-  if (gig.spam_routed) return 0;
+};
 
+const NOTIFY_CHUNK_SIZE = 100;
+
+function runMatchBatchForGig(
+  gig: MatchGigPayload,
+  afterEmail: string,
+  hooks?: RealtimeHooks
+): { sent: number; nextCursor: string | null } {
   const watchers = db
     .prepare(
       `SELECT email, alert_prefs_json, loc_filter_json, saved_searches_json
        FROM users
-       WHERE suspended = 0 AND email != ? AND email != 'system@gigmails.com'`
+       WHERE suspended = 0
+         AND email != ?
+         AND email != 'system@gigmails.com'
+         AND alert_prefs_json NOT LIKE '%"matchEmail":false%'
+         AND email > ?
+       ORDER BY email ASC
+       LIMIT ?`
     )
-    .all(gig.owner_email) as {
+    .all(gig.owner_email, afterEmail, NOTIFY_CHUNK_SIZE + 1) as {
     email: string;
     alert_prefs_json: string;
     loc_filter_json: string;
     saved_searches_json: string;
   }[];
 
-  let sent = 0;
-  for (const w of watchers) {
+  const hasMore = watchers.length > NOTIFY_CHUNK_SIZE;
+  const chunk = hasMore ? watchers.slice(0, NOTIFY_CHUNK_SIZE) : watchers;
+  if (chunk.length === 0) {
+    return { sent: 0, nextCursor: null };
+  }
+
+  const matchedItems: { email: string; text: string; subject: string }[] = [];
+  const subjectBase = `New Gig Match: ${gig.title} · KSh ${gig.pay.toLocaleString()}`.slice(0, 200);
+
+  for (const w of chunk) {
     const prefs = parseAlertPrefs(w.alert_prefs_json);
     if (!prefs.matchEmail) continue;
     let lf = { country: "", county: "", town: "", estate: "" };
@@ -300,21 +417,75 @@ function notifyMatchingUsersForGig(gig: {
     }
     const { matched, reason } = gigMatchesUserAlert(gig, prefs, lf, saved);
     if (!matched) continue;
+    const text =
+      `${gig.emp} posted "${gig.title}" (${gig.cat}) in ${gig.loc} for ${gig.work_date} at KSh ${gig.pay.toLocaleString()}. Match reason: ${reason}.`.slice(
+        0,
+        1000
+      );
+    matchedItems.push({ email: w.email, text, subject: subjectBase });
+  }
 
-    const ok = notifyUser(
-      w.email,
-      `${gig.emp} posted "${gig.title}" (${gig.cat}) in ${gig.loc} for ${gig.work_date} at KSh ${gig.pay.toLocaleString()}. Match reason: ${reason}.`,
-      {
-        category: "gig_match",
-        subject: `New Gig Match: ${gig.title} · KSh ${gig.pay.toLocaleString()}`,
-        gigId: gig.id,
-        senderEmail: "alerts@gigmails.com",
-        skipPrefCheck: true,
+  if (matchedItems.length > 0) {
+    const now = Date.now();
+    runTransaction(() => {
+      const stmt = db.prepare(
+        `INSERT INTO notifications (to_email, category, subject, gig_id, sender_email, text, is_read, created_at)
+         VALUES (?, 'gig_match', ?, ?, 'alerts@gigmails.com', ?, 0, ?)`
+      );
+      for (const item of matchedItems) {
+        stmt.run(item.email, item.subject, gig.id.slice(0, 60), item.text, now);
+        invalidateUnreadCountCache(item.email);
       }
+    });
+    hooks?.publish?.(
+      { type: "users", emails: matchedItems.map((m) => m.email) },
+      { type: "notification:new", category: "gig_match", gigId: gig.id }
     );
-    if (ok) sent += 1;
+  }
+
+  const lastProcessedEmail = chunk[chunk.length - 1].email;
+  return {
+    sent: matchedItems.length,
+    nextCursor: hasMore ? lastProcessedEmail : null,
+  };
+}
+
+export function notifyMatchingUsersForGig(gig: MatchGigPayload, hooks?: RealtimeHooks): number {
+  if (gig.publish_status && gig.publish_status !== "published") return 0;
+  if (gig.spam_routed) return 0;
+
+  const { sent, nextCursor } = runMatchBatchForGig(gig, "", hooks);
+  if (nextCursor) {
+    db.prepare(
+      `INSERT INTO notification_jobs (gig_id, last_email, payload_json, created_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(gig.id, nextCursor, JSON.stringify(gig), Date.now());
+    hooks?.scheduleAlarm?.(Date.now() + 100);
   }
   return sent;
+}
+
+export function processNotificationJobs(maxJobs = 5, hooks?: RealtimeHooks): number {
+  const jobs = db
+    .prepare("SELECT id, gig_id, last_email, payload_json FROM notification_jobs ORDER BY id ASC LIMIT ?")
+    .all(maxJobs) as { id: number; gig_id: string; last_email: string; payload_json: string }[];
+
+  let totalSent = 0;
+  for (const job of jobs) {
+    try {
+      const gig = JSON.parse(job.payload_json) as MatchGigPayload;
+      const { sent, nextCursor } = runMatchBatchForGig(gig, job.last_email, hooks);
+      totalSent += sent;
+      if (nextCursor) {
+        db.prepare("UPDATE notification_jobs SET last_email = ? WHERE id = ?").run(nextCursor, job.id);
+      } else {
+        db.prepare("DELETE FROM notification_jobs WHERE id = ?").run(job.id);
+      }
+    } catch {
+      db.prepare("DELETE FROM notification_jobs WHERE id = ?").run(job.id);
+    }
+  }
+  return totalSent;
 }
 
 const requireAuth: MiddlewareHandler<AppHonoEnv> = async (c, next) => {
@@ -325,29 +496,52 @@ const requireAuth: MiddlewareHandler<AppHonoEnv> = async (c, next) => {
   }
   const tokenHash = await hashToken(match[1]);
   const now = Date.now();
+  const cached = getCachedSession(tokenHash, now);
+  if (cached) {
+    c.set("user", {
+      email: cached.email,
+      name: cached.name,
+      gender: cached.gender,
+      admin: cached.admin,
+    });
+    c.set("tokenHash", tokenHash);
+    await next();
+    return;
+  }
+
   const row = db
     .prepare(
-      `SELECT u.email, u.name, u.gender, u.is_admin, u.suspended
+      `SELECT u.email, u.name, u.gender, u.is_admin, u.suspended, s.expires_at
        FROM sessions s
        JOIN users u ON u.email = s.user_email
        WHERE s.token_hash = ? AND s.expires_at > ?`
     )
     .get(tokenHash, now) as
-    | { email: string; name: string; gender: string; is_admin: number; suspended: number }
+    | {
+        email: string;
+        name: string;
+        gender: string;
+        is_admin: number;
+        suspended: number;
+        expires_at: number;
+      }
     | undefined;
 
   if (!row) {
     return c.json({ error: "Session expired or invalid" }, 401);
   }
   if (row.suspended) {
+    invalidateSessionsByEmail(row.email);
     return c.json({ error: "This account is suspended by an admin." }, 403);
   }
-  c.set("user", {
+  const userObj: AuthedUser = {
     email: row.email,
     name: row.name,
     gender: row.gender,
     admin: row.is_admin === 1 && row.email === ADM,
-  });
+  };
+  setCachedSession(tokenHash, { ...userObj, expiresAt: row.expires_at });
+  c.set("user", userObj);
   c.set("tokenHash", tokenHash);
   await next();
 };
@@ -413,6 +607,7 @@ function mapGigRow(
     spamRouted: Number(row.spam_routed || 0) === 1,
     replyToAddress,
     createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at || row.created_at),
   };
 }
 
@@ -443,30 +638,127 @@ function getAiClient(getEnv: () => AppEnv): GoogleGenAI | null {
   });
 }
 
-// Durable rate limit for auth endpoints (persisted in SQLite / DO storage)
-function checkAuthRateLimit(c: AppContext): Response | null {
-  const ip = getClientIp(c);
-  const now = Date.now();
-  const entry = db
-    .prepare("SELECT count, reset_at FROM auth_rate_limits WHERE ip = ?")
-    .get(ip) as { count: number; reset_at: number } | undefined;
-  if (!entry || now > entry.reset_at) {
-    db.prepare(
-      `INSERT INTO auth_rate_limits (ip, count, reset_at) VALUES (?, 1, ?)
-       ON CONFLICT(ip) DO UPDATE SET count = 1, reset_at = excluded.reset_at`
-    ).run(ip, now + 60_000);
-    return null;
-  }
-  const nextCount = entry.count + 1;
-  db.prepare("UPDATE auth_rate_limits SET count = ? WHERE ip = ?").run(nextCount, ip);
-  if (nextCount > 40) {
+// Scoped durable rate limit & lockout helpers (persisted in SQLite / DO storage)
+function checkScopedRateLimit(
+  c: AppContext,
+  scope: string,
+  maxReq: number,
+  windowMs: number,
+  subject = getClientIp(c),
+  strikeOnExceed = false
+): Response | null {
+  const res = consumeRateLimit(`rl:${scope}:${subject}`, maxReq, windowMs);
+  c.header("X-RateLimit-Limit", String(maxReq));
+  c.header("X-RateLimit-Remaining", String(res.remaining));
+  if (!res.allowed) {
+    if (strikeOnExceed) {
+      const ip = getClientIp(c);
+      recordIpStrike(ip, `Rate limit abuse (${scope})`, c.req.path, false);
+    }
+    const retryAfter = Math.max(1, Math.ceil((res.resetAt - Date.now()) / 1000));
+    c.header("Retry-After", String(retryAfter));
     return c.json({ error: "Too many requests. Please wait a moment." }, 429);
   }
   return null;
 }
 
-export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
+function checkAuthRateLimit(c: AppContext): Response | null {
+  return checkScopedRateLimit(c, "auth", 30, 60_000, getClientIp(c), true);
+}
+
+const MAX_LOGIN_FAILURES = 5;
+const LOGIN_LOCKOUT_MS = 15 * 60_000;
+
+function checkAccountLoginLock(email: string, now = Date.now()): { locked: boolean; retryAfterSec: number } {
+  const key = `acct:${email}`;
+  const row = db
+    .prepare("SELECT failures, locked_until FROM login_attempts WHERE attempt_key = ?")
+    .get(key) as { failures: number; locked_until: number } | undefined;
+  if (!row) return { locked: false, retryAfterSec: 0 };
+  const lockedUntil = Number(row.locked_until || 0);
+  if (lockedUntil > now) {
+    return { locked: true, retryAfterSec: Math.max(1, Math.ceil((lockedUntil - now) / 1000)) };
+  }
+  return { locked: false, retryAfterSec: 0 };
+}
+
+function recordAccountLoginFailure(email: string, now = Date.now()): void {
+  const key = `acct:${email}`;
+  const row = db
+    .prepare("SELECT failures, locked_until FROM login_attempts WHERE attempt_key = ?")
+    .get(key) as { failures: number; locked_until: number } | undefined;
+  const prevFailures = row && Number(row.locked_until || 0) <= now ? Number(row.failures || 0) : 0;
+  const failures = prevFailures + 1;
+  const lockedUntil = failures >= MAX_LOGIN_FAILURES ? now + LOGIN_LOCKOUT_MS : 0;
+  db.prepare(
+    `INSERT INTO login_attempts (attempt_key, failures, locked_until, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(attempt_key) DO UPDATE SET
+       failures = excluded.failures,
+       locked_until = excluded.locked_until,
+       updated_at = excluded.updated_at`
+  ).run(key, failures, lockedUntil, now);
+}
+
+function clearAccountLoginFailures(email: string): void {
+  db.prepare("DELETE FROM login_attempts WHERE attempt_key = ?").run(`acct:${email}`);
+}
+
+export function createApp(
+  getEnv: () => AppEnv,
+  hooks?: RealtimeHooks
+): Hono<AppHonoEnv> {
   const app = new Hono<AppHonoEnv>();
+
+  app.all("/api/_fw/honeypot", (c) => {
+    const ip = getClientIp(c);
+    const probed = sanitizeText(c.req.query("p") || c.req.path, 160);
+    recordIpStrike(ip, "Scanner/honeypot probe", probed, true);
+    applySecurityHeaders(c.res.headers, { isApi: true });
+    return c.json({ error: "Forbidden" }, 403);
+  });
+
+  app.use("/api/*", async (c, next) => {
+    const ip = getClientIp(c);
+    const isHttps = c.req.header("x-forwarded-proto") === "https";
+
+    if (c.req.path !== "/api/_fw/honeypot" && isScannerPath(c.req.path)) {
+      recordIpStrike(ip, "Scanner/honeypot probe", c.req.path, true);
+      applySecurityHeaders(c.res.headers, { isApi: true, isHttps });
+      return c.json({ error: "Forbidden" }, 403);
+    }
+
+    const blocked = getActiveIpBlock(ip);
+    if (blocked) {
+      applySecurityHeaders(c.res.headers, { isApi: true, isHttps });
+      return c.json(
+        {
+          error: "Access temporarily blocked by security firewall.",
+          blockedUntil: blocked.blockedUntil || null,
+        },
+        403
+      );
+    }
+
+    const globalLimit = checkScopedRateLimit(c, "api", 240, 60_000, ip, true);
+    if (globalLimit) {
+      applySecurityHeaders(c.res.headers, { isApi: true, isHttps });
+      return globalLimit;
+    }
+
+    const method = c.req.method.toUpperCase();
+    if (method === "POST" || method === "PUT" || method === "PATCH") {
+      const ct = (c.req.header("content-type") || "").toLowerCase();
+      const cl = Number(c.req.header("content-length") || 0);
+      if ((ct && !ct.startsWith("application/json")) || (cl > 0 && !ct.startsWith("application/json"))) {
+        applySecurityHeaders(c.res.headers, { isApi: true, isHttps });
+        return c.json({ error: "Content-Type must be application/json" }, 415);
+      }
+    }
+
+    await next();
+    applySecurityHeaders(c.res.headers, { isApi: true, isHttps });
+  });
 
   app.use(
     "/api/*",
@@ -476,6 +768,35 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     })
   );
 
+  // Single-use 30s WebSocket ticket endpoint
+  app.post("/api/ws-ticket", requireAuth, async (c) => {
+    const u = c.get("user");
+    const ticket = randomHex(24);
+    const ticketHash = await hashToken(ticket);
+    const expiresAt = Date.now() + 30_000;
+    db.prepare(
+      `INSERT INTO ws_tickets (ticket_hash, user_email, is_admin, expires_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(ticketHash, u.email, u.admin ? 1 : 0, expiresAt);
+
+    return c.json({
+      ticket,
+      expiresAt,
+      wsPath: "/api/ws",
+      wsSupported: Boolean(hooks?.wsSupported),
+    });
+  });
+
+  app.get("/api/ws", (c) => {
+    return c.json(
+      {
+        error: "WebSocket upgrade required",
+        wsSupported: Boolean(hooks?.wsSupported),
+      },
+      426
+    );
+  });
+
   // Health check
   app.get("/api/health", (c) => {
     const stats = db.prepare("SELECT value FROM system_settings WHERE key = 'last_purge_stats'").get() as
@@ -483,7 +804,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       | undefined;
     return c.json({
       ok: true,
-      retentionDays: 45,
+      retentionDays: MAIL_RETENTION_DAYS,
       lastPurge: stats ? JSON.parse(stats.value) : null,
     });
   });
@@ -537,6 +858,19 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       return c.json({ error: "Enter your password" }, 400);
     }
 
+    const now = Date.now();
+    const lock = checkAccountLoginLock(email, now);
+    if (lock.locked) {
+      c.header("Retry-After", String(lock.retryAfterSec));
+      return c.json(
+        {
+          error: "Too many failed login attempts. Try again later.",
+          retryAfterSec: lock.retryAfterSec,
+        },
+        429
+      );
+    }
+
     const user = db
       .prepare("SELECT email, name, gender, salt, password_hash, is_admin, suspended FROM users WHERE email = ?")
       .get(email) as
@@ -552,17 +886,16 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       | undefined;
 
     if (!user) {
-      return c.json({ error: "Couldn’t find your Gigmails Account" }, 401);
-    }
-    if (user.suspended) {
-      return c.json({ error: "This account is suspended by an admin." }, 403);
+      recordAccountLoginFailure(email, now);
+      return c.json({ error: "Invalid credentials." }, 401);
     }
 
     if (email === ADM) {
       const envPass = getEnv().ADMIN_PASSCODE?.trim();
       if (envPass) {
         if (!(await constantTimeEqual(password, envPass))) {
-          return c.json({ error: "Wrong password. Try again." }, 401);
+          recordAccountLoginFailure(email, now);
+          return c.json({ error: "Invalid credentials." }, 401);
         }
       } else {
         if (!user.password_hash) {
@@ -570,7 +903,8 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         }
         const check = await verifyPassword(password, user.salt, user.password_hash);
         if (!check.valid) {
-          return c.json({ error: "Wrong password. Try again." }, 401);
+          recordAccountLoginFailure(email, now);
+          return c.json({ error: "Invalid credentials." }, 401);
         }
         if (check.needsRehash) {
           const newSalt = randomHex(16);
@@ -585,7 +919,8 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     } else {
       const check = await verifyPassword(password, user.salt, user.password_hash);
       if (!check.valid) {
-        return c.json({ error: "Wrong password. Try again." }, 401);
+        recordAccountLoginFailure(email, now);
+        return c.json({ error: "Invalid credentials." }, 401);
       }
       if (check.needsRehash) {
         const newSalt = randomHex(16);
@@ -598,16 +933,71 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       }
     }
 
-    const token = await createSession(user.email);
+    if (user.suspended) {
+      return c.json({ error: "This account is suspended by an admin." }, 403);
+    }
+
+    clearAccountLoginFailures(email);
+    const isAdminUser = user.is_admin === 1 && user.email === ADM;
+    const token = await createSession(user.email, {
+      name: user.name,
+      gender: user.gender,
+      admin: isAdminUser,
+    });
     return c.json({
       token,
       user: {
         email: user.email,
         name: user.name,
         gender: user.gender,
-        admin: user.is_admin === 1 && user.email === ADM,
+        admin: isAdminUser,
       },
     });
+  });
+
+  app.post("/api/auth/change-password", requireAuth, async (c) => {
+    const u = c.get("user");
+    const body = await readJsonBody(c);
+    const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
+    const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
+    const confirm = typeof body.confirm === "string" ? body.confirm : "";
+
+    if (u.email === ADM && getEnv().ADMIN_PASSCODE?.trim()) {
+      return c.json({ error: "Admin passcode is managed via environment secrets." }, 403);
+    }
+    if (newPassword.length < 8 || !/[a-z]/i.test(newPassword) || !/\d/.test(newPassword)) {
+      return c.json({ error: "Password needs 8+ characters with a letter and a number" }, 400);
+    }
+    if (newPassword !== confirm) {
+      return c.json({ error: "Passwords don’t match" }, 400);
+    }
+
+    const row = db
+      .prepare("SELECT salt, password_hash FROM users WHERE email = ?")
+      .get(u.email) as { salt: string; password_hash: string } | undefined;
+    if (!row) {
+      return c.json({ error: "Account not found" }, 404);
+    }
+    const check = await verifyPassword(currentPassword, row.salt, row.password_hash);
+    if (!check.valid) {
+      return c.json({ error: "Current password is incorrect." }, 401);
+    }
+
+    const nextSalt = randomHex(16);
+    const nextHash = await hashPassword(newPassword, nextSalt);
+    db.prepare("UPDATE users SET salt = ?, password_hash = ? WHERE email = ?").run(
+      nextSalt,
+      nextHash,
+      u.email
+    );
+    revokeUserSessions(u.email);
+    hooks?.disconnectUser?.(u.email);
+    const token = await createSession(u.email, {
+      name: u.name,
+      gender: u.gender,
+      admin: u.admin,
+    });
+    return c.json({ ok: true, token });
   });
 
   app.post("/api/auth/admin-claim", async (c) => {
@@ -646,7 +1036,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       return c.json({ error: "Admin password has already been claimed." }, 409);
     }
 
-    const token = await createSession(ADM);
+    const token = await createSession(ADM, { name: "Admin", gender: "", admin: true });
     return c.json({
       token,
       user: { email: ADM, name: "Admin", gender: "", admin: true },
@@ -771,7 +1161,11 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       );
     }
 
-    const token = await createSession(email);
+    const token = await createSession(email, {
+      name: fullName,
+      gender,
+      admin: false,
+    });
     return c.json(
       {
         token,
@@ -786,50 +1180,49 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
   });
 
   app.post("/api/auth/logout", requireAuth, (c) => {
+    const u = c.get("user");
     const tokenHash = c.get("tokenHash");
     if (tokenHash) {
       db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+      invalidateSessionByToken(tokenHash);
     }
+    hooks?.disconnectUser?.(u.email);
     return c.json({ ok: true });
   });
 
-  // ================= STATE HYDRATION =================
+  // ================= STATE HYDRATION & INCREMENTAL SYNC =================
   app.get("/api/state", requireAuth, (c) => {
-    processScheduledAndSnoozed();
     const u = c.get("user");
+    const now = Date.now();
     const payStatus = isUserPaid(u.email, u.admin);
 
-    const gigRows = db
-      .prepare(
-        u.admin
-          ? `SELECT * FROM gigs
-             WHERE (publish_status = 'published' OR owner_email = ?)
-               AND (spam_routed = 0 OR owner_email = ? OR owner_email = 'system@gigmails.com')
-             ORDER BY work_date ASC, start_hour ASC`
-          : `SELECT * FROM gigs
-             WHERE removed_by_admin = 0
-               AND (publish_status = 'published' OR owner_email = ?)
-               AND (spam_routed = 0 OR owner_email = ? OR owner_email = 'system@gigmails.com')
-             ORDER BY work_date ASC, start_hour ASC`
-      )
-      .all(u.email, u.email) as Record<string, unknown>[];
+    const gigsLimitRaw = Number(c.req.query("gigsLimit") || 0);
+    const gigsOffsetRaw = Number(c.req.query("gigsOffset") || 0);
+    const useGigPagination = Number.isFinite(gigsLimitRaw) && gigsLimitRaw > 0;
+    const gigsLimit = useGigPagination ? Math.min(500, Math.max(10, Math.round(gigsLimitRaw))) : 0;
+    const gigsOffset = Math.max(0, Number.isFinite(gigsOffsetRaw) ? Math.round(gigsOffsetRaw) : 0);
 
-    // Ensure non-gig auto-routed spam entries appear in user's private Spam box by default unless restored or deleted
-    const existingFlags = db
-      .prepare("SELECT gig_id FROM user_gig_flags WHERE user_email = ?")
-      .all(u.email) as { gig_id: string }[];
-    const flaggedSet = new Set(existingFlags.map((f) => f.gig_id));
-    const spamBootStmt = db.prepare(
-      `INSERT OR IGNORE INTO user_gig_flags (user_email, gig_id, starred, snoozed_until, in_trash, trashed_at, in_spam, spam_at, is_read, label)
-       VALUES (?, ?, 0, 0, 0, 0, 1, ?, 0, '')`
-    );
-    for (const r of gigRows) {
-      if (Number(r.spam_routed || 0) === 1 && !flaggedSet.has(String(r.id))) {
-        spamBootStmt.run(u.email, String(r.id), Number(r.spam_at || Date.now()));
-      }
-    }
+    const baseGigSql = u.admin
+      ? `SELECT * FROM gigs
+         WHERE (publish_status = 'published' OR owner_email = ?)
+           AND (spam_routed = 0 OR owner_email = ? OR owner_email = 'system@gigmails.com')
+         ORDER BY work_date ASC, start_hour ASC`
+      : `SELECT * FROM gigs
+         WHERE removed_by_admin = 0
+           AND (publish_status = 'published' OR owner_email = ?)
+           AND (spam_routed = 0 OR owner_email = ? OR owner_email = 'system@gigmails.com')
+         ORDER BY work_date ASC, start_hour ASC`;
 
-    const gigs = gigRows.map((r) => mapGigRow(r, u.email, payStatus.paid));
+    const gigRows = useGigPagination
+      ? (db.prepare(`${baseGigSql} LIMIT ? OFFSET ?`).all(u.email, u.email, gigsLimit + 1, gigsOffset) as Record<
+          string,
+          unknown
+        >[])
+      : (db.prepare(baseGigSql).all(u.email, u.email) as Record<string, unknown>[]);
+
+    const hasMoreGigs = useGigPagination && gigRows.length > gigsLimit;
+    const slicedGigRows = useGigPagination ? gigRows.slice(0, gigsLimit) : gigRows;
+    const gigs = slicedGigRows.map((r) => mapGigRow(r, u.email, payStatus.paid));
 
     const userRow = db
       .prepare(
@@ -848,10 +1241,14 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     };
 
     const flagRows = db
-      .prepare("SELECT * FROM user_gig_flags WHERE user_email = ?")
+      .prepare(
+        `SELECT gig_id, starred, archived, snoozed_until, in_trash, in_spam, is_read, label
+         FROM user_gig_flags WHERE user_email = ?`
+      )
       .all(u.email) as {
       gig_id: string;
       starred: number;
+      archived: number;
       snoozed_until: number;
       in_trash: number;
       in_spam: number;
@@ -860,25 +1257,35 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     }[];
 
     const stars: string[] = [];
+    const archived: string[] = [];
     const snz: Record<string, number> = {};
     const trash: string[] = [];
     const purgedForever = new Set<string>();
     const spam: string[] = [];
     const read: string[] = [];
     const labels: Record<string, string> = {};
+    const flaggedSet = new Set<string>();
 
-    const now = Date.now();
     for (const f of flagRows) {
+      flaggedSet.add(f.gig_id);
       if (f.in_trash === 2) {
         purgedForever.add(f.gig_id);
         continue;
       }
       if (f.starred) stars.push(f.gig_id);
+      if (f.archived) archived.push(f.gig_id);
       if (f.snoozed_until > now) snz[f.gig_id] = f.snoozed_until;
       if (f.in_trash === 1) trash.push(f.gig_id);
       if (f.in_spam) spam.push(f.gig_id);
       if (f.is_read) read.push(f.gig_id);
       if (f.label) labels[f.gig_id] = f.label;
+    }
+
+    // Derive non-gig auto-routed spam read-only without mutating the database during GET /api/state
+    for (const g of gigs) {
+      if (g.spamRouted && !flaggedSet.has(g.id)) {
+        spam.push(g.id);
+      }
     }
 
     const visibleGigs = gigs.filter((g) => !purgedForever.has(g.id));
@@ -1016,21 +1423,10 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       st: row.status,
     }));
 
-    const approvedTypes = db
-      .prepare(
-        "SELECT name, description, super_cat FROM custom_gig_types WHERE status = 'Approved' ORDER BY created_at ASC"
-      )
-      .all() as { name: string; description: string; super_cat: string }[];
-
-    const verRows = db.prepare("SELECT employer_name FROM verified_employers").all() as {
-      employer_name: string;
-    }[];
-    const removedRows = db
-      .prepare("SELECT id FROM gigs WHERE removed_by_admin = 1")
-      .all() as { id: string }[];
-    const paynumRow = db
-      .prepare("SELECT value FROM system_settings WHERE key = 'paynum'")
-      .get() as { value: string } | undefined;
+    const approvedTypes = getApprovedCustomTypesCached();
+    const verEmps = getVerifiedEmployersCached();
+    const removedIds = getRemovedGigIdsCached();
+    const paynum = getPaynumCached();
 
     const myPayments = db
       .prepare(
@@ -1049,19 +1445,22 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       billing_cycle: string;
     }[];
 
-    const unreadRow = db
-      .prepare("SELECT COUNT(*) as c FROM notifications WHERE to_email = ? AND is_read = 0")
-      .get(u.email) as { c: number };
+    const unreadNotifications = getUnreadNotificationCountCached(u.email);
 
     const rawPlan = userRow?.sub_plan === "Business" ? "Business" : "Worker";
     const subUntil = Number(userRow?.sub_until || 0);
     const businessActive = u.admin || (rawPlan === "Business" && subUntil > now);
     const effectiveSubPlan = businessActive ? "Business" : "Worker";
 
+    const applyQuota = getUserApplyQuota(u.email, u.admin, now);
+
     return c.json({
+      serverTime: now,
+      hasMoreGigs,
       gigs: visibleGigs,
       state: {
         stars,
+        archived,
         snz,
         trash,
         spam,
@@ -1085,10 +1484,10 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         custom,
       },
       mod: {
-        removed: removedRows.map((r) => r.id),
-        ver: verRows.map((v) => v.employer_name),
-        types: approvedTypes.map((t) => ({ n: t.name, ds: t.description, sc: t.super_cat })),
-        paynum: paynumRow?.value || "",
+        removed: removedIds,
+        ver: verEmps,
+        types: approvedTypes,
+        paynum,
       },
       access: {
         paid: payStatus.paid,
@@ -1096,6 +1495,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         subPlan: effectiveSubPlan,
         subUntil,
         businessActive,
+        applyQuota,
         payments: myPayments.map((p) => ({
           id: p.id,
           phone: p.phone,
@@ -1104,11 +1504,290 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
           st: p.status,
           until: p.until_ts,
           planType: p.plan_type || "worker",
-          amount: Number(p.amount || 10),
+          amount: Number(p.amount ?? WORKER_PLAN_PRICE),
           cycle: p.billing_cycle || "12h",
         })),
       },
-      unreadNotifications: unreadRow.c,
+      applyQuota,
+      unreadNotifications,
+    });
+  });
+
+  app.get("/api/sync", requireAuth, (c) => {
+    const u = c.get("user");
+    const now = Date.now();
+    const sinceRaw = Number(c.req.query("since") || 0);
+    const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.min(sinceRaw, now) : now - 60_000;
+    const payStatus = isUserPaid(u.email, u.admin);
+
+    const changedGigRows = db
+      .prepare(
+        u.admin
+          ? `SELECT * FROM gigs
+             WHERE updated_at > ?
+               AND (publish_status = 'published' OR owner_email = ?)
+               AND (spam_routed = 0 OR owner_email = ? OR owner_email = 'system@gigmails.com')
+             ORDER BY updated_at ASC LIMIT 200`
+          : `SELECT * FROM gigs
+             WHERE updated_at > ?
+               AND removed_by_admin = 0
+               AND (publish_status = 'published' OR owner_email = ?)
+               AND (spam_routed = 0 OR owner_email = ? OR owner_email = 'system@gigmails.com')
+             ORDER BY updated_at ASC LIMIT 200`
+      )
+      .all(since, u.email, u.email) as Record<string, unknown>[];
+
+    const flagRows = db
+      .prepare(
+        `SELECT gig_id, starred, archived, snoozed_until, in_trash, in_spam, is_read, label
+         FROM user_gig_flags WHERE user_email = ?`
+      )
+      .all(u.email) as {
+      gig_id: string;
+      starred: number;
+      archived: number;
+      snoozed_until: number;
+      in_trash: number;
+      in_spam: number;
+      is_read: number;
+      label: string;
+    }[];
+
+    const stars: string[] = [];
+    const archived: string[] = [];
+    const snz: Record<string, number> = {};
+    const trash: string[] = [];
+    const purgedForever = new Set<string>();
+    const spam: string[] = [];
+    const read: string[] = [];
+    const labels: Record<string, string> = {};
+    const flaggedSet = new Set<string>();
+
+    for (const f of flagRows) {
+      flaggedSet.add(f.gig_id);
+      if (f.in_trash === 2) {
+        purgedForever.add(f.gig_id);
+        continue;
+      }
+      if (f.starred) stars.push(f.gig_id);
+      if (f.archived) archived.push(f.gig_id);
+      if (f.snoozed_until > now) snz[f.gig_id] = f.snoozed_until;
+      if (f.in_trash === 1) trash.push(f.gig_id);
+      if (f.in_spam) spam.push(f.gig_id);
+      if (f.is_read) read.push(f.gig_id);
+      if (f.label) labels[f.gig_id] = f.label;
+    }
+
+    const spamGigs = db
+      .prepare(
+        `SELECT id FROM gigs
+         WHERE spam_routed = 1 AND removed_by_admin = 0
+           AND (owner_email = ? OR owner_email = 'system@gigmails.com')`
+      )
+      .all(u.email) as { id: string }[];
+    for (const sg of spamGigs) {
+      if (!flaggedSet.has(sg.id)) {
+        spam.push(sg.id);
+      }
+    }
+
+    const changedGigs = changedGigRows
+      .map((r) => mapGigRow(r, u.email, payStatus.paid))
+      .filter((g) => !purgedForever.has(g.id));
+
+    const removedIds = getRemovedGigIdsCached();
+    const deletedGigIds = u.admin
+      ? Array.from(purgedForever)
+      : [...new Set([...removedIds, ...purgedForever])];
+
+    const appRows = db
+      .prepare(
+        `SELECT gig_id, status, log_json, why, skills
+         FROM applications WHERE user_email = ? AND updated_at > ?`
+      )
+      .all(u.email, since) as {
+      gig_id: string;
+      status: string;
+      log_json: string;
+      why: string;
+      skills: string;
+    }[];
+    const appsChanged: Record<string, { s: string; log: string[]; why: string; sk: string }> = {};
+    for (const a of appRows) {
+      appsChanged[a.gig_id] = {
+        s: a.status,
+        log: JSON.parse(a.log_json || '["Submitted"]'),
+        why: a.why,
+        sk: a.skills,
+      };
+    }
+
+    const ownerAppRows = db
+      .prepare(
+        `SELECT a.gig_id, a.user_email, COALESCE(usr.name, a.user_email) as applicant_name,
+                a.status, a.log_json, a.why, a.skills, a.updated_at
+         FROM applications a
+         JOIN gigs g ON g.id = a.gig_id
+         LEFT JOIN users usr ON usr.email = a.user_email
+         WHERE g.owner_email = ? AND a.updated_at > ?
+         ORDER BY a.updated_at DESC`
+      )
+      .all(u.email, since) as {
+      gig_id: string;
+      user_email: string;
+      applicant_name: string;
+      status: string;
+      log_json: string;
+      why: string;
+      skills: string;
+      updated_at: number;
+    }[];
+    const ownerAppsChanged: Record<
+      string,
+      {
+        applicantEmail: string;
+        applicantName: string;
+        s: string;
+        log: string[];
+        why: string;
+        sk: string;
+        updatedAt: number;
+      }[]
+    > = {};
+    for (const oa of ownerAppRows) {
+      if (!ownerAppsChanged[oa.gig_id]) ownerAppsChanged[oa.gig_id] = [];
+      ownerAppsChanged[oa.gig_id].push({
+        applicantEmail: oa.user_email,
+        applicantName: oa.applicant_name,
+        s: oa.status,
+        log: JSON.parse(oa.log_json || '["Submitted"]'),
+        why: oa.why,
+        sk: oa.skills,
+        updatedAt: oa.updated_at,
+      });
+    }
+
+    const msgRows = db
+      .prepare(
+        `SELECT m.gig_id, m.user_email, m.recipient_email, m.sender_name, m.body, m.display_time, m.created_at
+         FROM messages m
+         JOIN gigs g ON g.id = m.gig_id
+         WHERE m.created_at > ? AND (m.user_email = ? OR m.recipient_email = ? OR g.owner_email = ?)
+         ORDER BY m.created_at ASC LIMIT 120`
+      )
+      .all(since, u.email, u.email, u.email) as {
+      gig_id: string;
+      user_email: string;
+      recipient_email: string;
+      sender_name: string;
+      body: string;
+      display_time: string;
+      created_at: number;
+    }[];
+    const messagesNew = msgRows.map((m) => ({
+      gigId: m.gig_id,
+      m: m.body,
+      t: m.display_time,
+      senderEmail: m.user_email,
+      senderName: m.sender_name || m.user_email,
+      recipientEmail: m.recipient_email || GIGMAILS_INBOX,
+      createdAt: m.created_at,
+    }));
+
+    const notifRows = db
+      .prepare(
+        `SELECT id, to_email, category, subject, gig_id, sender_email, text, is_read, created_at
+         FROM notifications WHERE to_email = ? AND created_at > ?
+         ORDER BY created_at DESC LIMIT 50`
+      )
+      .all(u.email, since) as {
+      id: number;
+      to_email: string;
+      category: string;
+      subject: string;
+      gig_id: string;
+      sender_email: string;
+      text: string;
+      is_read: number;
+      created_at: number;
+    }[];
+    const notificationsNew = notifRows.map((r) => ({
+      id: r.id,
+      to: r.to_email,
+      from: r.sender_email || "alerts@gigmails.com",
+      category: r.category || "system",
+      subject: r.subject || "",
+      gigId: r.gig_id || "",
+      text: r.text,
+      read: r.is_read,
+      t: r.created_at,
+    }));
+
+    const unreadNotifications = getUnreadNotificationCountCached(u.email);
+
+    const userRow = db
+      .prepare(`SELECT sub_plan, sub_until FROM users WHERE email = ?`)
+      .get(u.email) as { sub_plan: string; sub_until: number } | undefined;
+    const rawPlan = userRow?.sub_plan === "Business" ? "Business" : "Worker";
+    const subUntil = Number(userRow?.sub_until || 0);
+    const businessActive = u.admin || (rawPlan === "Business" && subUntil > now);
+    const effectiveSubPlan = businessActive ? "Business" : "Worker";
+
+    const myPayments = db
+      .prepare(
+        `SELECT id, phone, code, pay_day, status, until_ts, plan_type, amount, billing_cycle
+         FROM payments WHERE user_email = ? ORDER BY created_at ASC`
+      )
+      .all(u.email) as {
+      id: string;
+      phone: string;
+      code: string;
+      pay_day: string;
+      status: string;
+      until_ts: number;
+      plan_type: string;
+      amount: number;
+      billing_cycle: string;
+    }[];
+
+    const applyQuota = getUserApplyQuota(u.email, u.admin, now);
+
+    return c.json({
+      serverTime: now,
+      gigs: changedGigs,
+      deletedGigIds,
+      flags: { stars, archived, snz, trash, spam, read, labels },
+      appsChanged,
+      ownerAppsChanged,
+      messagesNew,
+      notificationsNew,
+      unreadNotifications,
+      applyQuota,
+      access: {
+        paid: payStatus.paid,
+        until: payStatus.until,
+        subPlan: effectiveSubPlan,
+        subUntil,
+        businessActive,
+        applyQuota,
+        payments: myPayments.map((p) => ({
+          id: p.id,
+          phone: p.phone,
+          code: p.code,
+          day: p.pay_day,
+          st: p.status,
+          until: p.until_ts,
+          planType: p.plan_type || "worker",
+          amount: Number(p.amount ?? WORKER_PLAN_PRICE),
+          cycle: p.billing_cycle || "12h",
+        })),
+      },
+      mod: {
+        removed: removedIds,
+        ver: getVerifiedEmployersCached(),
+        types: getApprovedCustomTypesCached(),
+        paynum: getPaynumCached(),
+      },
     });
   });
 
@@ -1134,7 +1813,13 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     const today = getToday(now);
     const title = sanitizeText(b.title, 180);
     const emp = sanitizeText(b.emp, 120);
-    const cat = sanitizeText(b.cat, 100) || "Other Gigs";
+    const rawCat = sanitizeText(b.cat, 100);
+    const approvedCustomNames = getApprovedCustomTypesCached().map((t) => t.n);
+    const resolvedCat = resolveExactCategory(rawCat, approvedCustomNames);
+    if (!resolvedCat) {
+      return c.json({ error: "Select a valid GigMails category" }, 400);
+    }
+    const cat = resolvedCat;
     const rawTotal = Number(b.total);
     const total = kind === "advert" ? (Number.isFinite(rawTotal) && rawTotal >= 1 ? rawTotal : 1) : rawTotal;
     const rawPay = Number(b.pay);
@@ -1213,8 +1898,8 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         id, owner_email, kind, cat, emp, title, desc, loc, country, county, town, estate,
         work_date, start_hour, end_hour, hrs, pay, basis, total, taken, skills, exp, docs,
         deadline, verified, rating, terms, contact, about, expect, vis, is_sample, cancelled,
-        removed_by_admin, recipient_email, scheduled_at, publish_status, spam_routed, spam_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?)
+        removed_by_admin, recipient_email, scheduled_at, publish_status, spam_routed, spam_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       u.email,
@@ -1249,6 +1934,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       publishStatus,
       spamRouted ? 1 : 0,
       spamRouted ? now : 0,
+      now,
       now
     );
 
@@ -1257,25 +1943,33 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         `INSERT OR REPLACE INTO user_gig_flags (user_email, gig_id, starred, snoozed_until, in_trash, trashed_at, in_spam, spam_at, is_read, label)
          VALUES (?, ?, 0, 0, 0, 0, 1, ?, 0, 'Non-gig filtered')`
       ).run(u.email, id, now);
+      hooks?.publish?.({ type: "user", email: u.email }, { type: "gig:new", gigId: id, spamRouted: true });
     } else if (publishStatus === "published") {
-      notifyMatchingUsersForGig({
-        id,
-        owner_email: u.email,
-        title,
-        cat,
-        emp,
-        loc: fullLoc,
-        country,
-        county,
-        town,
-        estate,
-        pay: Math.round(pay),
-        work_date: date,
-        desc,
-        skills: skills || "–",
-        publish_status: publishStatus,
-        spam_routed: 0,
-      });
+      notifyMatchingUsersForGig(
+        {
+          id,
+          owner_email: u.email,
+          title,
+          cat,
+          emp,
+          loc: fullLoc,
+          country,
+          county,
+          town,
+          estate,
+          pay: Math.round(pay),
+          work_date: date,
+          desc,
+          skills: skills || "–",
+          publish_status: publishStatus,
+          spam_routed: 0,
+        },
+        hooks
+      );
+      hooks?.publish?.({ type: "all" }, { type: "gig:new", gigId: id });
+    } else if (publishStatus === "scheduled") {
+      hooks?.publish?.({ type: "user", email: u.email }, { type: "gig:new", gigId: id, publishStatus: "scheduled" });
+      hooks?.scheduleAlarm?.(scheduledAt);
     }
 
     if (Number.isInteger(b.draftId)) {
@@ -1306,25 +2000,33 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     if (String(row.owner_email) !== u.email && !u.admin) {
       return c.json({ error: "Only the gig owner can send this now" }, 403);
     }
-    db.prepare("UPDATE gigs SET publish_status = 'published', scheduled_at = 0 WHERE id = ?").run(gigId);
-    notifyMatchingUsersForGig({
-      id: gigId,
-      owner_email: String(row.owner_email),
-      title: String(row.title),
-      cat: String(row.cat),
-      emp: String(row.emp),
-      loc: String(row.loc),
-      country: String(row.country),
-      county: String(row.county),
-      town: String(row.town),
-      estate: String(row.estate),
-      pay: Number(row.pay),
-      work_date: String(row.work_date),
-      desc: String(row.desc),
-      skills: String(row.skills),
-      publish_status: "published",
-      spam_routed: Number(row.spam_routed || 0),
-    });
+    const now = Date.now();
+    db.prepare(
+      "UPDATE gigs SET publish_status = 'published', scheduled_at = 0, updated_at = ? WHERE id = ?"
+    ).run(now, gigId);
+    notifyMatchingUsersForGig(
+      {
+        id: gigId,
+        owner_email: String(row.owner_email),
+        title: String(row.title),
+        cat: String(row.cat),
+        emp: String(row.emp),
+        loc: String(row.loc),
+        country: String(row.country),
+        county: String(row.county),
+        town: String(row.town),
+        estate: String(row.estate),
+        pay: Number(row.pay),
+        work_date: String(row.work_date),
+        desc: String(row.desc),
+        skills: String(row.skills),
+        publish_status: "published",
+        spam_routed: Number(row.spam_routed || 0),
+      },
+      hooks
+    );
+    hooks?.publish?.({ type: "all" }, { type: "gig:new", gigId });
+    hooks?.scheduleAlarm?.(getNextAlarmTimestamp());
     return c.json({ ok: true });
   });
 
@@ -1367,10 +2069,14 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       about: String(row.about || ""),
       expect: String(row.expect || ""),
     };
+    const draftNow = Date.now();
     const insRow = db
-      .prepare("INSERT INTO drafts (user_email, data_json, updated_at) VALUES (?, ?, ?) RETURNING id")
-      .get(u.email, JSON.stringify(draftData).slice(0, 8000), Date.now()) as { id: number };
+      .prepare("INSERT INTO drafts (user_email, data_json, created_at, updated_at) VALUES (?, ?, ?, ?) RETURNING id")
+      .get(u.email, JSON.stringify(draftData).slice(0, 8000), draftNow, draftNow) as { id: number };
     deleteGigCascade(gigId);
+    invalidateRemovedGigIdsCache();
+    hooks?.publish?.({ type: "user", email: u.email }, { type: "gig:deleted", gigId });
+    hooks?.scheduleAlarm?.(getNextAlarmTimestamp());
     return c.json({ ok: true, draftId: Number(insRow.id) });
   });
 
@@ -1386,7 +2092,8 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     if (row.owner_email !== u.email && !u.admin) {
       return c.json({ error: "Only the gig owner can cancel this gig" }, 403);
     }
-    db.prepare("UPDATE gigs SET cancelled = 1 WHERE id = ?").run(gigId);
+    db.prepare("UPDATE gigs SET cancelled = 1, updated_at = ? WHERE id = ?").run(Date.now(), gigId);
+    hooks?.publish?.({ type: "all" }, { type: "gig:updated", gigId });
     return c.json({ ok: true });
   });
 
@@ -1396,6 +2103,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     gigId: string,
     patch: Partial<{
       starred: number;
+      archived: number;
       snoozed_until: number;
       in_trash: number;
       trashed_at: number;
@@ -1410,6 +2118,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       .get(email, gigId) as
       | {
           starred: number;
+          archived: number;
           snoozed_until: number;
           in_trash: number;
           trashed_at: number;
@@ -1420,22 +2129,36 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         }
       | undefined;
 
+    let defaultSpam = 0;
+    let defaultSpamAt = 0;
+    if (!cur && patch.in_spam === undefined && patch.in_trash === undefined) {
+      const gigRow = db
+        .prepare("SELECT spam_routed, spam_at FROM gigs WHERE id = ?")
+        .get(gigId) as { spam_routed: number; spam_at: number } | undefined;
+      if (gigRow?.spam_routed === 1) {
+        defaultSpam = 1;
+        defaultSpamAt = gigRow.spam_at || Date.now();
+      }
+    }
+
     const next = {
       starred: patch.starred ?? cur?.starred ?? 0,
+      archived: patch.archived ?? cur?.archived ?? 0,
       snoozed_until: patch.snoozed_until ?? cur?.snoozed_until ?? 0,
       in_trash: patch.in_trash ?? cur?.in_trash ?? 0,
       trashed_at: patch.trashed_at ?? cur?.trashed_at ?? 0,
-      in_spam: patch.in_spam ?? cur?.in_spam ?? 0,
-      spam_at: patch.spam_at ?? cur?.spam_at ?? 0,
+      in_spam: patch.in_spam ?? cur?.in_spam ?? defaultSpam,
+      spam_at: patch.spam_at ?? cur?.spam_at ?? defaultSpamAt,
       is_read: patch.is_read ?? cur?.is_read ?? 0,
       label: patch.label ?? cur?.label ?? "",
     };
 
     db.prepare(
-      `INSERT INTO user_gig_flags (user_email, gig_id, starred, snoozed_until, in_trash, trashed_at, in_spam, spam_at, is_read, label)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO user_gig_flags (user_email, gig_id, starred, archived, snoozed_until, in_trash, trashed_at, in_spam, spam_at, is_read, label)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(user_email, gig_id) DO UPDATE SET
          starred = excluded.starred,
+         archived = excluded.archived,
          snoozed_until = excluded.snoozed_until,
          in_trash = excluded.in_trash,
          trashed_at = excluded.trashed_at,
@@ -1447,6 +2170,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       email,
       gigId,
       next.starred,
+      next.archived,
       next.snoozed_until,
       next.in_trash,
       next.trashed_at,
@@ -1471,10 +2195,17 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     const action = sanitizeText(body.action, 30);
     const cur = db
       .prepare("SELECT * FROM user_gig_flags WHERE user_email = ? AND gig_id = ?")
-      .get(u.email, gigId) as { starred?: number } | undefined;
+      .get(u.email, gigId) as { starred?: number; archived?: number } | undefined;
+
+    let deletedGlobally = false;
+    let snoozedUntil = 0;
 
     if (action === "star") {
       upsertFlag(u.email, gigId, { starred: cur?.starred ? 0 : 1 });
+    } else if (action === "archive") {
+      upsertFlag(u.email, gigId, { archived: 1, in_trash: 0, trashed_at: 0, in_spam: 0, spam_at: 0 });
+    } else if (action === "unarchive") {
+      upsertFlag(u.email, gigId, { archived: 0 });
     } else if (action === "snooze") {
       const customUntil = Number(body.snoozeUntil || 0);
       let until = 0;
@@ -1484,35 +2215,50 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         const days = Math.min(30, Math.max(1, Number(body.days) || 1));
         until = Date.now() + days * 864e5;
       }
-      upsertFlag(u.email, gigId, { snoozed_until: until });
+      snoozedUntil = until;
+      upsertFlag(u.email, gigId, { snoozed_until: until, archived: 0 });
     } else if (action === "unsnooze") {
       upsertFlag(u.email, gigId, { snoozed_until: 0, is_read: 0 });
     } else if (action === "spam") {
-      upsertFlag(u.email, gigId, { in_spam: 1, spam_at: Date.now(), in_trash: 0, trashed_at: 0 });
+      upsertFlag(u.email, gigId, { in_spam: 1, spam_at: Date.now(), in_trash: 0, trashed_at: 0, archived: 0 });
     } else if (action === "unspam") {
       upsertFlag(u.email, gigId, { in_spam: 0, spam_at: 0, in_trash: 0 });
     } else if (action === "trash") {
-      upsertFlag(u.email, gigId, { in_trash: 1, in_spam: 0, spam_at: 0, trashed_at: Date.now() });
+      upsertFlag(u.email, gigId, { in_trash: 1, in_spam: 0, spam_at: 0, trashed_at: Date.now(), archived: 0 });
     } else if (action === "untrash") {
       upsertFlag(u.email, gigId, { in_trash: 0, trashed_at: 0, in_spam: 0, spam_at: 0 });
     } else if (action === "deleteForever") {
       if (exists.owner_email === u.email && exists.is_sample === 0) {
         deleteGigCascade(gigId);
+        invalidateRemovedGigIdsCache();
+        deletedGlobally = true;
       } else {
         upsertFlag(u.email, gigId, {
           in_trash: 2,
           in_spam: 0,
           spam_at: 0,
           starred: 0,
+          archived: 0,
           snoozed_until: 0,
         });
       }
     } else if (action === "read") {
       upsertFlag(u.email, gigId, { is_read: 1 });
+    } else if (action === "unread") {
+      upsertFlag(u.email, gigId, { is_read: 0 });
     } else if (action === "label") {
       upsertFlag(u.email, gigId, { label: sanitizeText(body.label, 60) });
     } else {
       return c.json({ error: "Invalid flag action" }, 400);
+    }
+
+    if (deletedGlobally) {
+      hooks?.publish?.({ type: "all" }, { type: "gig:deleted", gigId });
+    } else {
+      hooks?.publish?.({ type: "user", email: u.email }, { type: "flags:changed", gigId });
+    }
+    if (snoozedUntil > 0) {
+      hooks?.scheduleAlarm?.(snoozedUntil);
     }
 
     return c.json({ ok: true });
@@ -1522,6 +2268,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     const u = c.get("user");
     const body = await readJsonBody(c);
     const action = sanitizeText(body.action, 20);
+    const batchLabel = sanitizeText(body.label, 60);
     const ids = Array.isArray(body.ids)
       ? body.ids.map((x: unknown) => sanitizeText(x, 60)).filter(Boolean).slice(0, 200)
       : [];
@@ -1532,37 +2279,58 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
 
     const now = Date.now();
     const existsStmt = db.prepare("SELECT id, owner_email, is_sample FROM gigs WHERE id = ?");
+    const deletedIds: string[] = [];
+
     runTransaction(() => {
       for (const id of ids) {
         const g = existsStmt.get(id) as { id: string; owner_email: string; is_sample: number } | undefined;
         if (!g) continue;
         if (action === "b-star") upsertFlag(u.email, id, { starred: 1 });
         else if (action === "b-unstar") upsertFlag(u.email, id, { starred: 0 });
-        else if (action === "b-snz") upsertFlag(u.email, id, { snoozed_until: now + 864e5 });
+        else if (action === "b-archive")
+          upsertFlag(u.email, id, { archived: 1, in_trash: 0, trashed_at: 0, in_spam: 0, spam_at: 0 });
+        else if (action === "b-unarchive")
+          upsertFlag(u.email, id, { archived: 0 });
+        else if (action === "b-snz") upsertFlag(u.email, id, { snoozed_until: now + 864e5, archived: 0 });
         else if (action === "b-unsnz") upsertFlag(u.email, id, { snoozed_until: 0, is_read: 0 });
         else if (action === "b-spam")
-          upsertFlag(u.email, id, { in_spam: 1, spam_at: now, in_trash: 0, trashed_at: 0 });
+          upsertFlag(u.email, id, { in_spam: 1, spam_at: now, in_trash: 0, trashed_at: 0, archived: 0 });
         else if (action === "b-unspam")
           upsertFlag(u.email, id, { in_spam: 0, spam_at: 0, in_trash: 0 });
         else if (action === "b-trash")
-          upsertFlag(u.email, id, { in_trash: 1, in_spam: 0, spam_at: 0, trashed_at: now });
+          upsertFlag(u.email, id, { in_trash: 1, in_spam: 0, spam_at: 0, trashed_at: now, archived: 0 });
         else if (action === "b-res")
-          upsertFlag(u.email, id, { in_trash: 0, trashed_at: 0, in_spam: 0, spam_at: 0 });
+          upsertFlag(u.email, id, { in_trash: 0, trashed_at: 0, in_spam: 0, spam_at: 0, archived: 0 });
         else if (action === "b-del") {
           if (g.owner_email === u.email && g.is_sample === 0) {
             deleteGigCascade(id);
+            deletedIds.push(id);
           } else {
             upsertFlag(u.email, id, {
               in_trash: 2,
               in_spam: 0,
               spam_at: 0,
               starred: 0,
+              archived: 0,
               snoozed_until: 0,
             });
           }
         } else if (action === "b-read") upsertFlag(u.email, id, { is_read: 1 });
+        else if (action === "b-unread") upsertFlag(u.email, id, { is_read: 0 });
+        else if (action === "b-label") upsertFlag(u.email, id, { label: batchLabel });
       }
     });
+
+    if (deletedIds.length > 0) {
+      invalidateRemovedGigIdsCache();
+      for (const id of deletedIds) {
+        hooks?.publish?.({ type: "all" }, { type: "gig:deleted", gigId: id });
+      }
+    }
+    hooks?.publish?.({ type: "user", email: u.email }, { type: "flags:changed" });
+    if (action === "b-snz") {
+      hooks?.scheduleAlarm?.(now + 864e5);
+    }
 
     return c.json({ ok: true });
   });
@@ -1570,6 +2338,9 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
   // ================= APPLICATIONS & MESSAGES =================
   app.post("/api/gigs/:id/apply", requireAuth, async (c) => {
     const u = c.get("user");
+    const applyLimited = checkScopedRateLimit(c, "apply", 25, 10 * 60_000, u.email, false);
+    if (applyLimited) return applyLimited;
+
     const body = await readJsonBody(c);
     const gigId = sanitizeText(c.req.param("id"), 60);
     const gig = db.prepare("SELECT * FROM gigs WHERE id = ?").get(gigId) as
@@ -1582,10 +2353,11 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
           total: number;
           taken: number;
           cancelled: number;
+          removed_by_admin: number;
         }
       | undefined;
 
-    if (!gig) {
+    if (!gig || gig.removed_by_admin) {
       return c.json({ error: "Gig not found" }, 404);
     }
     if (gig.owner_email === u.email) {
@@ -1599,7 +2371,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
 
     const payStatus = isUserPaid(u.email, u.admin);
     if (!payStatus.paid && gig.kind === "task") {
-      return c.json({ error: "Pay KSh 10 to unlock replies for today" }, 402);
+      return c.json({ error: `Pay KSh ${WORKER_PLAN_PRICE} to unlock replies for today` }, 402);
     }
 
     const existing = db
@@ -1657,7 +2429,21 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       .get(gigId) as { title: string; owner_email: string };
     const targetOwner = fullGig?.owner_email || "system@gigmails.com";
 
-    runTransaction(() => {
+    const txResult = runTransaction(() => {
+      const dupInTx = db
+        .prepare("SELECT id FROM applications WHERE gig_id = ? AND user_email = ?")
+        .get(gigId, u.email);
+      if (dupInTx) {
+        return { kind: "dup" as const };
+      }
+
+      if (!u.admin) {
+        const quota = getUserApplyQuota(u.email, false, now);
+        if (quota.used >= quota.limit) {
+          return { kind: "limit" as const, quota };
+        }
+      }
+
       db.prepare(
         `INSERT INTO applications (gig_id, user_email, status, log_json, why, skills, licence, created_at, updated_at)
          VALUES (?, ?, 'Submitted', '["Submitted"]', ?, ?, ?, ?, ?)`
@@ -1695,11 +2481,59 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         );
         upsertFlag(targetOwner, gigId, { is_read: 0, in_trash: 0, snoozed_until: 0 });
       }
+
+      return { kind: "ok" as const };
     });
+
+    if (txResult.kind === "dup") {
+      return c.json({ error: "You have already applied to this gig" }, 409);
+    }
+
+    if (txResult.kind === "limit") {
+      const q = txResult.quota;
+      return c.json(
+        {
+          error: `Daily application limit reached (${q.used}/${q.limit} in ${q.windowHours}h). Unlock +${q.boostExtraPerPack} more applications for KSh ${q.boostPrice} via M-Pesa.`,
+          code: "APPLY_LIMIT",
+          limit: q.limit,
+          used: q.used,
+          resetsAt: q.resetsAt,
+          upgradePrice: q.boostPrice,
+        },
+        402
+      );
+    }
+
+    const updatedQuota = getUserApplyQuota(u.email, u.admin, now);
+
+    hooks?.publish?.(
+      { type: "user", email: u.email },
+      { type: "application:updated", gigId, status: "Submitted" }
+    );
+    hooks?.publish?.(
+      { type: "user", email: u.email },
+      { type: "apply:quota", applyQuota: updatedQuota }
+    );
+    hooks?.publish?.(
+      { type: "user", email: u.email },
+      { type: "notification:new", category: "status_change", gigId }
+    );
+    if (targetOwner && targetOwner !== "system@gigmails.com" && targetOwner !== u.email) {
+      hooks?.publish?.(
+        { type: "user", email: targetOwner },
+        { type: "application:updated", gigId, applicantEmail: u.email, status: "Submitted" }
+      );
+      hooks?.publish?.({ type: "user", email: targetOwner }, { type: "message:new", gigId });
+      hooks?.publish?.(
+        { type: "user", email: targetOwner },
+        { type: "notification:new", category: "status_change", gigId }
+      );
+    }
 
     return c.json(
       {
         ok: true,
+        applyQuota: updatedQuota,
         message:
           gig.kind === "advert"
             ? "Inquiry sent privately to advertiser's inbox. See Outbox."
@@ -1768,7 +2602,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
           );
           return { full: true as const };
         }
-        db.prepare("UPDATE gigs SET taken = taken + 1 WHERE id = ?").run(gigId);
+        db.prepare("UPDATE gigs SET taken = taken + 1, updated_at = ? WHERE id = ?").run(now, gigId);
 
         const booked = db
           .prepare(
@@ -1828,6 +2662,10 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     });
 
     if (advanceTx.full) {
+      hooks?.publish?.(
+        { type: "user", email: targetEmail },
+        { type: "application:updated", gigId, status: "Rejected" }
+      );
       return c.json(
         {
           error: "Can’t confirm: this gig is already full.",
@@ -1835,6 +2673,18 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         },
         409
       );
+    }
+
+    hooks?.publish?.(
+      { type: "users", emails: [targetEmail, gig.owner_email] },
+      { type: "application:updated", gigId, applicantEmail: targetEmail, status: nextStatus }
+    );
+    hooks?.publish?.(
+      { type: "user", email: targetEmail },
+      { type: "notification:new", category: "status_change", gigId }
+    );
+    if (nextStatus === "Accepted") {
+      hooks?.publish?.({ type: "all" }, { type: "gig:updated", gigId });
     }
 
     return c.json({ ok: true, status: nextStatus, warning });
@@ -1881,6 +2731,15 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         createdAt: now,
       }
     );
+
+    hooks?.publish?.(
+      { type: "users", emails: [targetEmail, gig.owner_email] },
+      { type: "application:updated", gigId, applicantEmail: targetEmail, status: "Rejected" }
+    );
+    hooks?.publish?.(
+      { type: "user", email: targetEmail },
+      { type: "notification:new", category: "status_change", gigId }
+    );
     return c.json({ ok: true });
   });
 
@@ -1897,9 +2756,13 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       | { title: string; owner_email: string }
       | undefined;
     const now = Date.now();
+    const freedSlot = ST.indexOf(appRow.status) >= 3;
     runTransaction(() => {
-      if (ST.indexOf(appRow.status) >= 3) {
-        db.prepare("UPDATE gigs SET taken = MAX(0, taken - 1) WHERE id = ?").run(gigId);
+      if (freedSlot) {
+        db.prepare("UPDATE gigs SET taken = MAX(0, taken - 1), updated_at = ? WHERE id = ?").run(
+          now,
+          gigId
+        );
       }
       db.prepare("UPDATE applications SET status = 'Withdrawn', updated_at = ? WHERE id = ?").run(
         now,
@@ -1932,23 +2795,109 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         }
       }
     });
+
+    hooks?.publish?.(
+      { type: "user", email: u.email },
+      { type: "application:updated", gigId, status: "Withdrawn" }
+    );
+    hooks?.publish?.(
+      { type: "user", email: u.email },
+      { type: "notification:new", category: "status_change", gigId }
+    );
+    if (gig?.owner_email && gig.owner_email !== "system@gigmails.com" && gig.owner_email !== u.email) {
+      hooks?.publish?.(
+        { type: "user", email: gig.owner_email },
+        { type: "application:updated", gigId, applicantEmail: u.email, status: "Withdrawn" }
+      );
+      hooks?.publish?.(
+        { type: "user", email: gig.owner_email },
+        { type: "notification:new", category: "status_change", gigId }
+      );
+    }
+    if (freedSlot) {
+      hooks?.publish?.({ type: "all" }, { type: "gig:updated", gigId });
+    }
+
     return c.json({ ok: true });
   });
 
-  app.post("/api/gigs/:id/messages", requireAuth, async (c) => {
+  app.get("/api/gigs/:id/messages", requireAuth, (c) => {
     const u = c.get("user");
-    const reqBody = await readJsonBody(c);
     const gigId = sanitizeText(c.req.param("id"), 60);
-    const gig = db.prepare("SELECT id, owner_email, kind, title FROM gigs WHERE id = ?").get(gigId) as
-      | { id: string; owner_email: string; kind: string; title: string }
+    const gig = db.prepare("SELECT id, owner_email FROM gigs WHERE id = ?").get(gigId) as
+      | { id: string; owner_email: string }
       | undefined;
     if (!gig) {
       return c.json({ error: "Gig not found" }, 404);
     }
 
+    const limitRaw = Number(c.req.query("limit") || 50);
+    const limit = Math.min(200, Math.max(10, Number.isFinite(limitRaw) ? Math.round(limitRaw) : 50));
+    const beforeRaw = Number(c.req.query("before") || 0);
+    const before = Number.isFinite(beforeRaw) && beforeRaw > 0 ? Math.round(beforeRaw) : 0;
+
+    const isOwner = gig.owner_email === u.email;
+    const rows = (
+      before > 0
+        ? db
+            .prepare(
+              `SELECT user_email, recipient_email, sender_name, body, display_time, created_at
+               FROM messages
+               WHERE gig_id = ? AND created_at < ?
+                 AND (? = 1 OR user_email = ? OR recipient_email = ?)
+               ORDER BY created_at DESC LIMIT ?`
+            )
+            .all(gigId, before, isOwner ? 1 : 0, u.email, u.email, limit + 1)
+        : db
+            .prepare(
+              `SELECT user_email, recipient_email, sender_name, body, display_time, created_at
+               FROM messages
+               WHERE gig_id = ?
+                 AND (? = 1 OR user_email = ? OR recipient_email = ?)
+               ORDER BY created_at DESC LIMIT ?`
+            )
+            .all(gigId, isOwner ? 1 : 0, u.email, u.email, limit + 1)
+    ) as {
+      user_email: string;
+      recipient_email: string;
+      sender_name: string;
+      body: string;
+      display_time: string;
+      created_at: number;
+    }[];
+
+    const hasMore = rows.length > limit;
+    const chronological = rows.slice(0, limit).reverse();
+    return c.json({
+      messages: chronological.map((m) => ({
+        m: m.body,
+        t: m.display_time,
+        senderEmail: m.user_email,
+        senderName: m.sender_name || m.user_email,
+        recipientEmail: m.recipient_email || GIGMAILS_INBOX,
+        createdAt: m.created_at,
+      })),
+      hasMore,
+    });
+  });
+
+  app.post("/api/gigs/:id/messages", requireAuth, async (c) => {
+    const u = c.get("user");
+    const msgLimited = checkScopedRateLimit(c, "msg", 30, 5 * 60_000, u.email, false);
+    if (msgLimited) return msgLimited;
+
+    const reqBody = await readJsonBody(c);
+    const gigId = sanitizeText(c.req.param("id"), 60);
+    const gig = db.prepare("SELECT id, owner_email, kind, title, removed_by_admin FROM gigs WHERE id = ?").get(gigId) as
+      | { id: string; owner_email: string; kind: string; title: string; removed_by_admin: number }
+      | undefined;
+    if (!gig || gig.removed_by_admin) {
+      return c.json({ error: "Gig not found" }, 404);
+    }
+
     const payStatus = isUserPaid(u.email, u.admin);
     if (!payStatus.paid && gig.kind === "task" && gig.owner_email !== u.email) {
-      return c.json({ error: "Pay KSh 10 to unlock replies for today" }, 402);
+      return c.json({ error: `Pay KSh ${WORKER_PLAN_PRICE} to unlock replies for today` }, 402);
     }
 
     const body = sanitizeText(reqBody.message, 1000);
@@ -1963,7 +2912,18 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     let recipientEmail = gig.owner_email;
     if (gig.owner_email === u.email) {
       const reqTarget = sanitizeText(reqBody.recipientEmail, 120).toLowerCase();
-      if (reqTarget && reqTarget !== u.email) {
+      if (reqTarget && reqTarget !== u.email && reqTarget !== GIGMAILS_INBOX) {
+        const isParticipant = db
+          .prepare(
+            `SELECT 1 as ok FROM applications WHERE gig_id = ? AND user_email = ?
+             UNION ALL
+             SELECT 1 as ok FROM messages WHERE gig_id = ? AND (user_email = ? OR recipient_email = ?)
+             LIMIT 1`
+          )
+          .get(gigId, reqTarget, gigId, reqTarget, reqTarget);
+        if (!isParticipant) {
+          return c.json({ error: "Recipient is not an applicant or participant on this gig" }, 403);
+        }
         recipientEmail = reqTarget;
       } else {
         const latestApplicant = db
@@ -2000,7 +2960,16 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         }
       );
       upsertFlag(recipientEmail, gigId, { is_read: 0, in_trash: 0, snoozed_until: 0 });
+      hooks?.publish?.(
+        { type: "user", email: recipientEmail },
+        { type: "notification:new", category: "reply", gigId }
+      );
     }
+
+    hooks?.publish?.(
+      { type: "users", emails: [u.email, recipientEmail] },
+      { type: "message:new", gigId }
+    );
 
     return c.json(
       {
@@ -2010,6 +2979,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         senderEmail: u.email,
         senderName: u.name,
         recipientEmail,
+        createdAt: now,
       },
       201
     );
@@ -2029,12 +2999,14 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         .prepare("UPDATE drafts SET data_json = ?, updated_at = ? WHERE id = ? AND user_email = ? RETURNING id")
         .all(json, now, draftId, u.email);
       if (updated.length > 0) {
+        hooks?.publish?.({ type: "user", email: u.email }, { type: "state:changed" });
         return c.json({ id: draftId });
       }
     }
     const insRow = db
-      .prepare("INSERT INTO drafts (user_email, data_json, updated_at) VALUES (?, ?, ?) RETURNING id")
-      .get(u.email, json, now) as { id: number };
+      .prepare("INSERT INTO drafts (user_email, data_json, created_at, updated_at) VALUES (?, ?, ?, ?) RETURNING id")
+      .get(u.email, json, now, now) as { id: number };
+    hooks?.publish?.({ type: "user", email: u.email }, { type: "state:changed" });
     return c.json({ id: Number(insRow.id) }, 201);
   });
 
@@ -2045,6 +3017,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       return c.json({ error: "Invalid draft id" }, 400);
     }
     db.prepare("DELETE FROM drafts WHERE id = ? AND user_email = ?").run(draftId, u.email);
+    hooks?.publish?.({ type: "user", email: u.email }, { type: "state:changed" });
     return c.json({ ok: true });
   });
 
@@ -2069,6 +3042,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         employer
       );
     }
+    hooks?.publish?.({ type: "user", email: u.email }, { type: "state:changed" });
     return c.json({ ok: true, saved: !cur });
   });
 
@@ -2110,15 +3084,19 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
        VALUES (?, ?, ?, ?, ?, 'Pending review', ?)`
     ).run(u.email, n, sc, fullDesc, Math.round(py), Date.now());
 
+    hooks?.publish?.({ type: "admins" }, { type: "admin:update", kind: "types" });
     return c.json({ ok: true }, 201);
   });
 
   // ================= PAYMENTS & NOTIFICATIONS =================
   app.post("/api/payments/submit", requireAuth, async (c) => {
     const u = c.get("user");
+    const payLimited = checkScopedRateLimit(c, "pay", 10, 15 * 60_000, `${u.email}:${getClientIp(c)}`, false);
+    if (payLimited) return payLimited;
+
     const body = await readJsonBody(c);
     const phone = sanitizeText(body.phone, 24);
-    const code = sanitizeText(body.code, 20).toUpperCase();
+    const code = sanitizeText(body.code, 20).replace(/\s+/g, "").toUpperCase();
     const rawPlanType = sanitizeText(body.planType, 40) as PlanTypeId;
     const planType: PlanTypeId = rawPlanType in PAYMENT_PLANS ? rawPlanType : "worker";
     const plan = PAYMENT_PLANS[planType];
@@ -2142,19 +3120,32 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     const id = "P" + now;
 
     db.prepare(
-      `INSERT INTO payments (id, user_email, phone, code, pay_day, status, plan_type, amount, billing_cycle, until_ts, created_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, 0, ?)`
-    ).run(id, u.email, phone, code, payDay, plan.id, plan.amount, plan.cycleLabel, now);
+      `INSERT INTO payments (id, user_email, phone, code, pay_day, status, plan_type, amount, billing_cycle, until_ts, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, 0, ?, ?)`
+    ).run(id, u.email, phone, code, payDay, plan.id, plan.amount, plan.cycleLabel, now, now);
 
     notifyUser(
       ADM,
       `💰 New ${plan.title} (${plan.cycleLabel}, KSh ${plan.amount.toLocaleString()}) payment to authenticate from ${u.name} (${u.email}), M-Pesa code ${code}.`,
-      { category: "payment", subject: `Payment Auth Needed: ${plan.title} · ${code}` }
+      { category: "payment", subject: `Payment Auth Needed: ${plan.title} · ${code}`, createdAt: now }
     );
     notifyUser(
       u.email,
       `⏳ Gigmails: Your ${plan.title} payment (code ${code}, KSh ${plan.amount.toLocaleString()}) was received. Admin must authenticate and approve it before activation.`,
-      { category: "payment", subject: `Payment Pending Admin Auth: ${code}` }
+      { category: "payment", subject: `Payment Pending Admin Auth: ${code}`, createdAt: now }
+    );
+
+    hooks?.publish?.(
+      { type: "admins" },
+      { type: "payment:submitted", paymentId: id, email: u.email, code, amount: plan.amount }
+    );
+    hooks?.publish?.(
+      { type: "user", email: u.email },
+      { type: "payment:updated", paymentId: id, status: "pending" }
+    );
+    hooks?.publish?.(
+      { type: "user", email: u.email },
+      { type: "notification:new", category: "payment" }
     );
 
     return c.json({ ok: true, id, planType: plan.id, amount: plan.amount }, 201);
@@ -2171,12 +3162,17 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
 
   app.get("/api/notifications", requireAuth, (c) => {
     const u = c.get("user");
+    const limitRaw = Number(c.req.query("limit") || 50);
+    const limit = Math.min(200, Math.max(10, Number.isFinite(limitRaw) ? Math.round(limitRaw) : 50));
+    const offsetRaw = Number(c.req.query("offset") || 0);
+    const offset = Math.max(0, Number.isFinite(offsetRaw) ? Math.round(offsetRaw) : 0);
+
     const rows = db
       .prepare(
         `SELECT id, to_email, category, subject, gig_id, sender_email, text, is_read, created_at
-         FROM notifications WHERE to_email = ? ORDER BY created_at DESC LIMIT 120`
+         FROM notifications WHERE to_email = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`
       )
-      .all(u.email) as {
+      .all(u.email, limit + 1, offset) as {
       id: number;
       to_email: string;
       category: string;
@@ -2187,8 +3183,9 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       is_read: number;
       created_at: number;
     }[];
+    const hasMore = rows.length > limit;
     return c.json({
-      notifications: rows.map((r) => ({
+      notifications: rows.slice(0, limit).map((r) => ({
         id: r.id,
         to: r.to_email,
         from: r.sender_email || "alerts@gigmails.com",
@@ -2199,6 +3196,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         read: r.is_read,
         t: r.created_at,
       })),
+      hasMore,
       alertPrefs: getUserAlertPrefs(u.email),
     });
   });
@@ -2206,6 +3204,8 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
   app.post("/api/notifications/read-all", requireAuth, (c) => {
     const u = c.get("user");
     db.prepare("UPDATE notifications SET is_read = 1 WHERE to_email = ?").run(u.email);
+    invalidateUnreadCountCache(u.email);
+    hooks?.publish?.({ type: "user", email: u.email }, { type: "notification:read" });
     return c.json({ ok: true });
   });
 
@@ -2216,6 +3216,8 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       return c.json({ error: "Invalid notification id" }, 400);
     }
     db.prepare("UPDATE notifications SET is_read = 1 WHERE id = ? AND to_email = ?").run(id, u.email);
+    invalidateUnreadCountCache(u.email);
+    hooks?.publish?.({ type: "user", email: u.email }, { type: "notification:read", id });
     return c.json({ ok: true });
   });
 
@@ -2323,6 +3325,12 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       }
     }
 
+    if (createdCount > 0) {
+      hooks?.publish?.(
+        { type: "user", email: u.email },
+        { type: "notification:new", category: "gig_match" }
+      );
+    }
     return c.json({ ok: true, createdCount });
   });
 
@@ -2380,6 +3388,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       );
     }
 
+    hooks?.publish?.({ type: "user", email: u.email }, { type: "state:changed" });
     return c.json({ ok: true });
   });
 
@@ -2412,6 +3421,10 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
          WHERE email = ?`
       ).run(u.email);
     });
+    invalidateUnreadCountCache(u.email);
+    invalidateRemovedGigIdsCache();
+    invalidateApprovedTypesCache();
+    hooks?.publish?.({ type: "user", email: u.email }, { type: "state:changed" });
     return c.json({ ok: true });
   });
 
@@ -2419,20 +3432,38 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
   app.get("/api/admin/overview", requireAuth, requireAdmin, (c) => {
     const q = sanitizeText(c.req.query("q"), 100).toLowerCase();
     const u = c.get("user");
-    const allGigs = db
-      .prepare("SELECT * FROM gigs ORDER BY created_at DESC")
-      .all() as Record<string, unknown>[];
-    const filteredGigs = allGigs
-      .filter((g) => {
-        if (!q) return true;
-        const hay = `${g.title} ${g.emp} ${g.id} ${g.cat}`.toLowerCase();
-        return hay.includes(q);
-      })
-      .slice(0, 60)
-      .map((r) => mapGigRow(r, u.email, true));
+    const gigsLimitRaw = Number(c.req.query("gigsLimit") || 40);
+    const gigsLimit = Math.min(200, Math.max(10, Number.isFinite(gigsLimitRaw) ? Math.round(gigsLimitRaw) : 40));
+    const gigsOffset = Math.max(0, Number(c.req.query("gigsOffset") || 0) || 0);
+
+    const paymentsLimitRaw = Number(c.req.query("paymentsLimit") || 50);
+    const paymentsLimit = Math.min(200, Math.max(10, Number.isFinite(paymentsLimitRaw) ? Math.round(paymentsLimitRaw) : 50));
+    const paymentsOffset = Math.max(0, Number(c.req.query("paymentsOffset") || 0) || 0);
+
+    const usersLimitRaw = Number(c.req.query("usersLimit") || 50);
+    const usersLimit = Math.min(200, Math.max(10, Number.isFinite(usersLimitRaw) ? Math.round(usersLimitRaw) : 50));
+    const usersOffset = Math.max(0, Number(c.req.query("usersOffset") || 0) || 0);
+
+    const gigRows = (
+      q
+        ? db
+            .prepare(
+              `SELECT * FROM gigs
+               WHERE lower(title || ' ' || emp || ' ' || id || ' ' || cat) LIKE ?
+               ORDER BY created_at DESC LIMIT ? OFFSET ?`
+            )
+            .all(`%${q}%`, gigsLimit + 1, gigsOffset)
+        : db
+            .prepare("SELECT * FROM gigs ORDER BY created_at DESC LIMIT ? OFFSET ?")
+            .all(gigsLimit + 1, gigsOffset)
+    ) as Record<string, unknown>[];
+    const hasMoreGigs = gigRows.length > gigsLimit;
+    const filteredGigs = gigRows.slice(0, gigsLimit).map((r) => mapGigRow(r, u.email, true));
 
     const customTypes = db
-      .prepare("SELECT id, user_email, name, super_cat, description, pay, status FROM custom_gig_types ORDER BY created_at DESC")
+      .prepare(
+        "SELECT id, user_email, name, super_cat, description, pay, status FROM custom_gig_types ORDER BY created_at DESC LIMIT 100"
+      )
       .all() as {
       id: number;
       user_email: string;
@@ -2445,9 +3476,11 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
 
     const usersRows = db
       .prepare(
-        "SELECT email, name, gender, sub_plan, sub_until, suspended FROM users WHERE email != 'system@gigmails.com' ORDER BY created_at DESC"
+        `SELECT email, name, gender, sub_plan, sub_until, suspended
+         FROM users WHERE email != 'system@gigmails.com'
+         ORDER BY created_at DESC LIMIT ? OFFSET ?`
       )
-      .all() as {
+      .all(usersLimit + 1, usersOffset) as {
       email: string;
       name: string;
       gender: string;
@@ -2455,6 +3488,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       sub_until: number;
       suspended: number;
     }[];
+    const hasMoreUsers = usersRows.length > usersLimit;
 
     const now = Date.now();
     const activePayEmails = new Set(
@@ -2469,12 +3503,14 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       ).map((r) => r.user_email)
     );
 
-    const payments = db
+    const paymentsRows = db
       .prepare(
         `SELECT id, user_email, phone, code, pay_day, status, plan_type, amount, billing_cycle, until_ts
-         FROM payments ORDER BY created_at DESC`
+         FROM payments
+         ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC
+         LIMIT ? OFFSET ?`
       )
-      .all() as {
+      .all(paymentsLimit + 1, paymentsOffset) as {
       id: string;
       user_email: string;
       phone: string;
@@ -2486,27 +3522,30 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       billing_cycle: string;
       until_ts: number;
     }[];
+    const hasMorePayments = paymentsRows.length > paymentsLimit;
 
-    const removedIds = (
-      db.prepare("SELECT id FROM gigs WHERE removed_by_admin = 1").all() as { id: string }[]
-    ).map((r) => r.id);
-    const verEmps = (
-      db.prepare("SELECT employer_name FROM verified_employers").all() as { employer_name: string }[]
-    ).map((r) => r.employer_name);
-    const paynumRow = db
-      .prepare("SELECT value FROM system_settings WHERE key = 'paynum'")
-      .get() as { value: string } | undefined;
+    const removedIds = getRemovedGigIdsCached();
+    const verEmps = getVerifiedEmployersCached();
+    const paynum = getPaynumCached();
     const purgeRow = db
       .prepare("SELECT value FROM system_settings WHERE key = 'last_purge_stats'")
       .get() as { value: string } | undefined;
 
+    const pendingPaymentsRow = db
+      .prepare("SELECT COUNT(*) as c FROM payments WHERE status = 'pending'")
+      .get() as { c: number } | undefined;
+    const pendingTypesRow = db
+      .prepare("SELECT COUNT(*) as c FROM custom_gig_types WHERE status = 'Pending review'")
+      .get() as { c: number } | undefined;
+
     return c.json({
       counts: {
         removed: removedIds.length,
-        typesWaiting: customTypes.filter((t) => t.status === "Pending review").length,
-        paymentsWaiting: payments.filter((p) => p.status === "pending").length,
+        typesWaiting: Number(pendingTypesRow?.c || 0),
+        paymentsWaiting: Number(pendingPaymentsRow?.c || 0),
       },
       gigs: filteredGigs,
+      hasMoreGigs,
       removedIds,
       verEmps,
       types: customTypes.map((t) => ({
@@ -2518,7 +3557,7 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         py: t.pay,
         st: t.status,
       })),
-      users: usersRows.map((usr) => {
+      users: usersRows.slice(0, usersLimit).map((usr) => {
         const bizActive = usr.sub_plan === "Business" && Number(usr.sub_until || 0) > now;
         return {
           email: usr.email,
@@ -2530,7 +3569,8 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
           accessToday: activePayEmails.has(usr.email),
         };
       }),
-      payments: payments.map((p) => ({
+      hasMoreUsers,
+      payments: paymentsRows.slice(0, paymentsLimit).map((p) => ({
         id: p.id,
         email: p.user_email,
         phone: p.phone,
@@ -2538,10 +3578,27 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
         day: p.pay_day,
         st: p.status,
         planType: p.plan_type || "worker",
-        amount: Number(p.amount || 10),
+        amount: Number(p.amount ?? WORKER_PLAN_PRICE),
         cycle: p.billing_cycle || "12h",
       })),
-      paynum: paynumRow?.value || "",
+      hasMorePayments,
+      paynum,
+      applySettings: getApplySettingsCached(),
+      blockedIps: db
+        .prepare(
+          `SELECT ip, reason, strikes, blocked_until, manual, last_path, updated_at
+           FROM blocked_ips ORDER BY updated_at DESC LIMIT 100`
+        )
+        .all()
+        .map((r) => ({
+          ip: String(r.ip),
+          reason: String(r.reason || ""),
+          strikes: Number(r.strikes || 1),
+          blockedUntil: Number(r.blocked_until || 0),
+          manual: Number(r.manual) === 1,
+          lastPath: String(r.last_path || ""),
+          updatedAt: Number(r.updated_at || 0),
+        })),
       lastPurge: purgeRow ? JSON.parse(purgeRow.value) : null,
     });
   });
@@ -2555,7 +3612,13 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       return c.json({ error: "Gig not found" }, 404);
     }
     const next = row.removed_by_admin ? 0 : 1;
-    db.prepare("UPDATE gigs SET removed_by_admin = ? WHERE id = ?").run(next, gigId);
+    db.prepare("UPDATE gigs SET removed_by_admin = ?, updated_at = ? WHERE id = ?").run(
+      next,
+      Date.now(),
+      gigId
+    );
+    invalidateRemovedGigIdsCache();
+    hooks?.publish?.({ type: "all" }, { type: "admin:update", kind: "gigs", gigId });
     return c.json({ ok: true, removed: next === 1 });
   });
 
@@ -2573,6 +3636,8 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     } else {
       db.prepare("INSERT INTO verified_employers (employer_name) VALUES (?)").run(emp);
     }
+    invalidateVerifiedEmployersCache();
+    hooks?.publish?.({ type: "all" }, { type: "admin:update", kind: "verified" });
     return c.json({ ok: true, verified: !cur });
   });
 
@@ -2584,6 +3649,8 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
       return c.json({ error: "Invalid type id" }, 400);
     }
     db.prepare("UPDATE custom_gig_types SET status = ? WHERE id = ?").run(decision, typeId);
+    invalidateApprovedTypesCache();
+    hooks?.publish?.({ type: "all" }, { type: "admin:update", kind: "types" });
     return c.json({ ok: true, status: decision });
   });
 
@@ -2601,9 +3668,12 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
     }
     const next = row.suspended ? 0 : 1;
     db.prepare("UPDATE users SET suspended = ? WHERE email = ?").run(next, email);
+    invalidateSessionsByEmail(email);
     if (next === 1) {
       db.prepare("DELETE FROM sessions WHERE user_email = ?").run(email);
+      hooks?.disconnectUser?.(email);
     }
+    hooks?.publish?.({ type: "admins" }, { type: "admin:update", kind: "users" });
     return c.json({ ok: true, suspended: next === 1 });
   });
 
@@ -2634,12 +3704,21 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
 
     const planKey = (p.plan_type in PAYMENT_PLANS ? p.plan_type : "worker") as PlanTypeId;
     const plan = PAYMENT_PLANS[planKey];
+    const storedAmt = Number(p.amount ?? plan.amount);
     const now = Date.now();
+    let finalUntil = 0;
 
     if (decision === "ok") {
       runTransaction(() => {
         let until = now + plan.durationMs;
-        if (plan.planName === "Business") {
+        if (plan.id === "apply_boost") {
+          const cfg = getApplySettingsCached();
+          until = now + cfg.windowHours * 3600_000;
+          db.prepare(
+            `INSERT INTO apply_boosts (user_email, payment_id, extra_limit, window_start, expires_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          ).run(p.user_email, payId, cfg.boostExtra, now, until, now);
+        } else if (plan.planName === "Business") {
           const curUser = db
             .prepare("SELECT sub_until FROM users WHERE email = ?")
             .get(p.user_email) as { sub_until: number } | undefined;
@@ -2659,44 +3738,155 @@ export function createApp(getEnv: () => AppEnv): Hono<AppHonoEnv> {
           const baseTs = Math.max(now, Number(curPay?.max_until || 0));
           until = baseTs + plan.durationMs;
         }
+        finalUntil = until;
 
-        db.prepare("UPDATE payments SET status = 'approved', until_ts = ? WHERE id = ?").run(
+        db.prepare("UPDATE payments SET status = 'approved', until_ts = ?, updated_at = ? WHERE id = ?").run(
           until,
+          now,
           payId
         );
 
         const untilDisplay = formatNairobiTime(until);
+        const cfg = getApplySettingsCached();
         notifyUser(
           p.user_email,
-          plan.planName === "Business"
-            ? `✅ Gigmails: Your ${plan.title} payment (code ${p.code}, KSh ${plan.amount.toLocaleString()}) was approved by Admin. General Advert Posting is now active until ${untilDisplay}.`
-            : `✅ Gigmails: Your ${plan.title} payment (code ${p.code}, KSh ${plan.amount.toLocaleString()}) was approved by Admin. Replies to task owners and contacts are active until ${untilDisplay}.`,
-          { category: "payment", subject: `${plan.title} Activated: ${p.code}` }
+          plan.id === "apply_boost"
+            ? `✅ Gigmails: Your Apply Boost payment (code ${p.code}, KSh ${storedAmt.toLocaleString()}) was approved by Admin. +${cfg.boostExtra} daily applications added until ${untilDisplay}.`
+            : plan.planName === "Business"
+            ? `✅ Gigmails: Your ${plan.title} payment (code ${p.code}, KSh ${storedAmt.toLocaleString()}) was approved by Admin. General Advert Posting is now active until ${untilDisplay}.`
+            : `✅ Gigmails: Your ${plan.title} payment (code ${p.code}, KSh ${storedAmt.toLocaleString()}) was approved by Admin. Replies to task owners and contacts are active until ${untilDisplay}.`,
+          { category: "payment", subject: `${plan.title} Activated: ${p.code}`, createdAt: now }
         );
       });
     } else {
-      db.prepare("UPDATE payments SET status = 'declined' WHERE id = ?").run(payId);
+      db.prepare("UPDATE payments SET status = 'declined', updated_at = ? WHERE id = ?").run(now, payId);
       notifyUser(
         p.user_email,
-        `❌ Gigmails: Your ${plan.title} payment (code ${p.code}, KSh ${plan.amount.toLocaleString()}) was declined by Admin. Please check your M-Pesa confirmation code and submit again.`,
-        { category: "payment", subject: `Payment Declined: ${p.code}` }
+        `❌ Gigmails: Your ${plan.title} payment (code ${p.code}, KSh ${storedAmt.toLocaleString()}) was declined by Admin. Please check your M-Pesa confirmation code and submit again.`,
+        { category: "payment", subject: `Payment Declined: ${p.code}`, createdAt: now }
       );
     }
+
+    hooks?.publish?.(
+      { type: "user", email: p.user_email },
+      {
+        type: "payment:decided",
+        paymentId: payId,
+        status: decision === "ok" ? "approved" : "declined",
+        planType: plan.id,
+        until: finalUntil,
+      }
+    );
+    if (decision === "ok" && plan.id === "apply_boost") {
+      const targetUserRow = db
+        .prepare("SELECT is_admin FROM users WHERE email = ?")
+        .get(p.user_email) as { is_admin: number } | undefined;
+      hooks?.publish?.(
+        { type: "user", email: p.user_email },
+        {
+          type: "apply:quota",
+          applyQuota: getUserApplyQuota(
+            p.user_email,
+            Number(targetUserRow?.is_admin) === 1 && p.user_email === ADM,
+            now
+          ),
+        }
+      );
+    }
+    hooks?.publish?.(
+      { type: "user", email: p.user_email },
+      { type: "notification:new", category: "payment" }
+    );
+    hooks?.publish?.({ type: "admins" }, { type: "admin:update", kind: "payments", paymentId: payId });
+
     return c.json({ ok: true });
   });
 
   app.post("/api/admin/settings", requireAuth, requireAdmin, async (c) => {
     const body = await readJsonBody(c);
-    const paynum = sanitizeText(body.paynum, 80);
+    if (typeof body.paynum === "string") {
+      const paynum = sanitizeText(body.paynum, 80);
+      db.prepare(
+        `INSERT INTO system_settings (key, value) VALUES ('paynum', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      ).run(paynum);
+      invalidatePaynumCache();
+    }
+
+    const upsertNumSetting = (key: string, val: unknown, min: number, max: number) => {
+      if (val === undefined || val === null || val === "") return;
+      const n = Number(val);
+      if (Number.isFinite(n) && n >= min && n <= max) {
+        db.prepare(
+          `INSERT INTO system_settings (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+        ).run(key, String(Math.round(n)));
+      }
+    };
+    upsertNumSetting("apply_base_limit", body.applyBaseLimit, 1, 100);
+    upsertNumSetting("apply_window_hours", body.applyWindowHours, 1, 168);
+    upsertNumSetting("apply_boost_price", body.applyBoostPrice, 1, 10000);
+    upsertNumSetting("apply_boost_extra", body.applyBoostExtra, 1, 200);
+    invalidateApplySettingsCache();
+
+    hooks?.publish?.({ type: "all" }, { type: "admin:update", kind: "settings" });
+    return c.json({ ok: true, applySettings: getApplySettingsCached() });
+  });
+
+  app.get("/api/admin/blocked-ips", requireAuth, requireAdmin, (c) => {
+    const rows = db
+      .prepare(
+        `SELECT ip, reason, strikes, blocked_until, manual, last_path, updated_at
+         FROM blocked_ips ORDER BY updated_at DESC LIMIT 100`
+      )
+      .all()
+      .map((r) => ({
+        ip: String(r.ip),
+        reason: String(r.reason || ""),
+        strikes: Number(r.strikes || 1),
+        blockedUntil: Number(r.blocked_until || 0),
+        manual: Number(r.manual) === 1,
+        lastPath: String(r.last_path || ""),
+        updatedAt: Number(r.updated_at || 0),
+      }));
+    return c.json({ blockedIps: rows });
+  });
+
+  app.post("/api/admin/blocked-ips/block", requireAuth, requireAdmin, async (c) => {
+    const body = await readJsonBody(c);
+    const ip = sanitizeText(body.ip, 80);
+    const reason = sanitizeText(body.reason, 180) || "Manually blocked by Admin";
+    if (!ip || ip === "unknown") {
+      return c.json({ error: "Enter a valid IP address" }, 400);
+    }
+    const now = Date.now();
     db.prepare(
-      `INSERT INTO system_settings (key, value) VALUES ('paynum', ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-    ).run(paynum);
+      `INSERT INTO blocked_ips (ip, reason, strikes, blocked_until, manual, last_path, created_at, updated_at)
+       VALUES (?, ?, 1, ?, 1, '', ?, ?)
+       ON CONFLICT(ip) DO UPDATE SET
+         reason = excluded.reason,
+         manual = 1,
+         blocked_until = excluded.blocked_until,
+         updated_at = excluded.updated_at`
+    ).run(ip, reason, now + 365 * 86400_000, now, now);
+    hooks?.publish?.({ type: "admins" }, { type: "admin:update", kind: "firewall" });
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/admin/blocked-ips/unblock", requireAuth, requireAdmin, async (c) => {
+    const body = await readJsonBody(c);
+    const ip = sanitizeText(body.ip, 80);
+    if (!ip) {
+      return c.json({ error: "IP address required" }, 400);
+    }
+    db.prepare("DELETE FROM blocked_ips WHERE ip = ?").run(ip);
+    hooks?.publish?.({ type: "admins" }, { type: "admin:update", kind: "firewall" });
     return c.json({ ok: true });
   });
 
   app.post("/api/admin/purge", requireAuth, requireAdmin, (c) => {
     const summary = purgeExpiredGigs(true);
+    hooks?.publish?.({ type: "all" }, { type: "admin:update", kind: "purge" });
     return c.json({ ok: true, summary });
   });
 

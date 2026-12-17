@@ -16,6 +16,10 @@ export function getToday(now = Date.now()): string {
   return new Date(now + 3 * 3600 * 1000).toISOString().slice(0, 10);
 }
 
+export function addNairobiDays(days: number, now = Date.now()): string {
+  return getToday(now + days * 86400 * 1000);
+}
+
 export function formatNairobiTime(ts: number): string {
   try {
     return new Intl.DateTimeFormat("en-GB", {
@@ -32,24 +36,41 @@ export const TODAY = getToday();
 export const ADM = "jobsimiyu8@gmail.com";
 export const DOM = "@gigmails.com";
 export const GIGMAILS_INBOX = "gigmails@gigmails.com";
-export const RETENTION_DAYS = 45;
-export const RETENTION_MS = RETENTION_DAYS * 86400 * 1000; // 45 days (1.5 months)
-export const TRASH_RETENTION_MS = RETENTION_MS; // 45 days for Inbox, Outbox, Drafts & Trash
+export const BRAND_LOGO_URL = "/assets/aistudio/gigmails-logo-closer_b10b56a7.png";
+
+// Single source of truth for limits, pricing, and retention durations
+export const MAIL_RETENTION_DAYS = 30;
+export const RETENTION_MS = MAIL_RETENTION_DAYS * 86400 * 1000;
+export const TRASH_RETENTION_MS = RETENTION_MS;
 export const SPAM_RETENTION_HOURS = 3;
-export const SPAM_RETENTION_MS = SPAM_RETENTION_HOURS * 60 * 60 * 1000; // 3 hours global spam auto-cleanup
-export const ACCESS_DURATION_MS = 432e5; // 12 hours (KSh 10 Worker Plan)
+export const SPAM_RETENTION_MS = SPAM_RETENTION_HOURS * 60 * 60 * 1000;
+
+export const WORKER_PLAN_PRICE = 20;
+export const WORKER_ANNUAL_PRICE = 3650;
+export const BUSINESS_MONTHLY_PRICE = 299;
+export const BUSINESS_ANNUAL_PRICE = 3588;
+export const ACCESS_DURATION_MS = 12 * 60 * 60 * 1000; // 12 hours (KSh 20 Worker Plan)
 export const SUBSCRIPTION_MONTH_MS = 30 * 86400 * 1000; // 30 days
 export const SUBSCRIPTION_YEAR_MS = 365 * 86400 * 1000; // 1 year (per annum)
+
+export const APPLY_WINDOW_HOURS = 24;
+export const APPLY_BASE_LIMIT = 5;
+export const APPLY_BOOST_PRICE = 50;
+export const APPLY_BOOST_EXTRA = 10;
+
+export const SAFETY_JOB_FEE_NOTICE =
+  "Never pay money to get a job. Report anyone who asks for a fee.";
 
 export type PlanTypeId =
   | "worker"
   | "worker_annual"
   | "business_monthly"
-  | "business_annual";
+  | "business_annual"
+  | "apply_boost";
 
 export interface PaymentPlanSpec {
   id: PlanTypeId;
-  planName: "Worker" | "Business";
+  planName: "Worker" | "Business" | "ApplyBoost";
   cycleLabel: string;
   amount: number;
   durationMs: number;
@@ -62,37 +83,46 @@ export const PAYMENT_PLANS: Record<PlanTypeId, PaymentPlanSpec> = {
     id: "worker",
     planName: "Worker",
     cycleLabel: "12 hours",
-    amount: 10,
+    amount: WORKER_PLAN_PRICE,
     durationMs: ACCESS_DURATION_MS,
-    title: "Worker Plan · KSh 10",
-    desc: "General Worker Plan (10 bob): unlock replies to task owners and owner contacts for 12 hours.",
+    title: `Worker Plan · KSh ${WORKER_PLAN_PRICE}`,
+    desc: `General Worker Plan (KSh ${WORKER_PLAN_PRICE}): unlock replies to task owners and owner contacts for 12 hours.`,
   },
   worker_annual: {
     id: "worker_annual",
     planName: "Worker",
     cycleLabel: "Per annum (1 year)",
-    amount: 3650,
+    amount: WORKER_ANNUAL_PRICE,
     durationMs: SUBSCRIPTION_YEAR_MS,
-    title: "Worker Plan (Per Annum) · KSh 3,650/yr",
+    title: `Worker Plan (Per Annum) · KSh ${WORKER_ANNUAL_PRICE.toLocaleString()}/yr`,
     desc: "Annual Worker Plan: full year access to reply to task owners and view contacts.",
   },
   business_monthly: {
     id: "business_monthly",
     planName: "Business",
     cycleLabel: "Monthly (30 days)",
-    amount: 299,
+    amount: BUSINESS_MONTHLY_PRICE,
     durationMs: SUBSCRIPTION_MONTH_MS,
-    title: "Business Plan · KSh 299/mo",
+    title: `Business Plan · KSh ${BUSINESS_MONTHLY_PRICE}/mo`,
     desc: "Go Premium: post general adverts as mails (other than gigs) publicly across categories.",
   },
   business_annual: {
     id: "business_annual",
     planName: "Business",
     cycleLabel: "Per annum (1 year)",
-    amount: 3588,
+    amount: BUSINESS_ANNUAL_PRICE,
     durationMs: SUBSCRIPTION_YEAR_MS,
-    title: "Business Plan (Per Annum) · KSh 3,588/yr",
-    desc: "Annual Business Plan (12 months × KSh 299): post general adverts as mails all year.",
+    title: `Business Plan (Per Annum) · KSh ${BUSINESS_ANNUAL_PRICE.toLocaleString()}/yr`,
+    desc: `Annual Business Plan (12 months × KSh ${BUSINESS_MONTHLY_PRICE}): post general adverts as mails all year.`,
+  },
+  apply_boost: {
+    id: "apply_boost",
+    planName: "ApplyBoost",
+    cycleLabel: `+${APPLY_BOOST_EXTRA} applies / ${APPLY_WINDOW_HOURS}h`,
+    amount: APPLY_BOOST_PRICE,
+    durationMs: APPLY_WINDOW_HOURS * 60 * 60 * 1000,
+    title: `Apply Boost · KSh ${APPLY_BOOST_PRICE}`,
+    desc: `Unlock +${APPLY_BOOST_EXTRA} extra gig applications for the current ${APPLY_WINDOW_HOURS}-hour window (M-Pesa manual approval).`,
   },
 };
 
@@ -139,7 +169,7 @@ export const CATS: CatEntry[] = [
   ["Other Gigs", "✨", 1200, "Anything useful"],
   ["Drivers", "🚌", 2000, "Valid driving licence, road safety, route knowledge"],
   ["Turn Boys", "🧰", 1000, "Loading, helping the driver, hard work"],
-  ["Makanga", "🎫", 1200, "Fare collection, customer care, honesty (helps PSV drivers)"]
+  ["Makanga", "🎫", 1200, "Fare collection, customer care, honesty (helps PSV drivers)"],
 ];
 
 export const CAT2: [string, string, string][] = [
@@ -178,16 +208,26 @@ export const CAT2: [string, string, string][] = [
   ['33. Gas suppliers and gas services gigs', 'Only authorized gas suppliers and qualified technicians should offer regulated gas services.', 'Domestic cooking gas delivery|LPG cylinder supply|Commercial gas supply|Restaurant gas supply|Gas cylinder exchange|Gas cylinder collection|Gas stove installation|Gas cooker repair|Gas leak inspection|Gas pipeline installation|Gas pipeline repair|Gas regulator replacement|Gas hose replacement|Gas safety inspection|Commercial kitchen gas maintenance|Gas equipment maintenance|Gas appliance installation'],
   ['34. Property, land and real estate gigs', '', 'House rental agent|Property viewing assistant|Land viewing assistant|Property photography|Property videography|Rental property inspection|Property management|Tenant sourcing|Landlord assistance|Property valuation|Property documentation assistance|Real estate consultancy|House staging|Property cleaning|Property caretaker|Garden maintenance|Building inspection|Vacant property supervision|Property advertising|Short-term accommodation management|Property maintenance coordination'],
   ['35. Other utility and essential supply gigs', '', 'Electricity supply and authorized connection services|Solar power supply|Battery supply|Firewood supply|Charcoal supply where legally permitted|Cooking gas supply|Drinking water supply|Ice supply|Food supply|Grocery supply|Building materials supply|Cement supply|Sand supply|Stones supply|Timber supply|Plumbing materials supply|Electrical materials supply|Internet bundles supply|Mobile airtime supply|Office stationery supply|Emergency household supplies'],
-  ['36. Other professional and specialist gigs', '', 'Surveyor services|Architect consultations|Civil engineering consultations|Structural engineering consultations|Quantity surveying|Interior architecture|Environmental consultancy|Agricultural consultancy|Veterinary consultation|Financial consultancy|Investment research|Insurance consultancy|Human resource consultancy|Immigration consultancy|Educational consultancy|Career counselling|Scientific research assistance|Laboratory services|Translation and interpretation|Professional auditing']
+  ['36. Other professional and specialist gigs', '', 'Surveyor services|Architect consultations|Civil engineering consultations|Structural engineering consultations|Quantity surveying|Interior architecture|Environmental consultancy|Agricultural consultancy|Veterinary consultation|Financial consultancy|Investment research|Insurance consultancy|Human resource consultancy|Immigration consultancy|Educational consultancy|Career counselling|Scientific research assistance|Laboratory services|Translation and interpretation|Professional auditing'],
+  ['37. International Remote Jobs', 'Work remotely for employers abroad without relocation or upfront placement fees.', 'Remote customer support:Handle global customer tickets|Remote virtual assistant:Manage international calendars and inbox|Remote software engineering:Build web and mobile software|Remote UI/UX design:Design digital products remotely|Remote QA testing:Test apps and software builds|Remote bookkeeping:Maintain international accounts|Remote data annotation:Train AI and review datasets|Remote sales SDR:Book international B2B demos|Remote tech support:Troubleshoot SaaS products'],
+  ['38. Jobs Abroad', 'Lawful overseas contracts only. Employers and licensed agencies must never ask applicants for placement or visa fees.', 'Hospitality and hotel staff:Verified overseas hotel and dining roles|Caregiving and healthcare support:Licensed eldercare and clinical support abroad|Heavy truck and PSV driving:Valid commercial licence and international permit|Warehouse and logistics crew:Fulfilment and inventory roles abroad|Skilled trades and welding:Certified masonry, plumbing, electrical and welding|Agriculture and greenhouse workers:Seasonal farm and produce teams'],
+  ['39. Online Writing Gigs', 'Paid writing, editing and content work from anywhere.', 'Blog and SEO articles:Research and write original web articles|Copywriting:Write landing pages and ad copy|Academic proofreading:Edit grammar, formatting and clarity|Technical writing:Write guides, SOPs and API docs|Scriptwriting:Write YouTube, TikTok and podcast scripts|Product descriptions:Write e-commerce catalogue copy|Grant and proposal writing:Draft structured funding proposals|Translation and localization:Translate Swahili and English content']
 ];
 
-const CAT2_ICONS = ["⏱","💻","📱","🚚","🏠","🏨","🛎","🎨","🎓","💼","📣","🏗","💅","🎉","🌾","🚗","🐾","🧭","🛒","🔧","⌛","🛡","🗺","💧","🌐","🛠","🔌","🏘","🌿","🩺","⚖","🤝","♻","🔥","🏡","🔬"];
+const CAT2_ICONS = ["⏱","💻","📱","🚚","🏠","🏨","🛎","🎨","🎓","💼","📣","🏗","💅","🎉","🌾","🚗","🐾","🧭","🛒","🔧","⌛","🛡","🗺","💧","🌐","🛠","🔌","🏘","🌿","🩺","⚖","🤝","♻","🔥","🏡","🔬","🌍","✈️","✍️"];
+const CAT2_EXTRA: Record<string, [number, string]> = {
+  "International Remote Jobs": [4500, "Fluent English, reliable internet, remote work tools"],
+  "Jobs Abroad": [6500, "Valid passport, trade certification, lawful contract verification"],
+  "Online Writing Gigs": [2200, "Research, clean grammar, original SEO and article writing"],
+};
 for (let i = 0; i < CAT2.length; i++) {
+  const title = CAT2[i][0].replace(/^\d+\.\s*/, "");
+  const extra = CAT2_EXTRA[title];
   CATS.push([
-    CAT2[i][0].replace(/^\d+\.\s*/, ""),
-    CAT2_ICONS[i],
-    1000 + ((i * 7) % 12) * 150,
-    "Relevant skill, reliability"
+    title,
+    CAT2_ICONS[i] || "✨",
+    extra ? extra[0] : 1000 + ((i * 7) % 12) * 150,
+    extra ? extra[1] : "Relevant skill, reliability"
   ]);
 }
 
@@ -203,6 +243,18 @@ export const SPEC: Record<string, [string, string]> = {
   "Makanga": [
     "A makanga is a person who helps a PSV driver by collecting fares, calling out stops, helping passengers on and off, and keeping the vehicle in order.",
     "Be honest with the money, polite to passengers, clean and well kempt, and on time. Follow traffic rules and the driver’s instructions."
+  ],
+  "International Remote Jobs": [
+    "Remote role with an international client or company. Legitimate employers interview you and never ask for registration or equipment deposit fees.",
+    "Ensure stable internet, meet agreed time-zone hours, and use clear written communication."
+  ],
+  "Jobs Abroad": [
+    "Overseas opportunity posted under strict GigMails safety rules. Never pay any agent or employer a visa, medical, registration or processing fee to be shortlisted.",
+    "Verify employer licence and signed contract terms before travelling or sharing sensitive documents."
+  ],
+  "Online Writing Gigs": [
+    "Remote writing or editing task paid per article, word count, or milestone via M-Pesa or agreed invoice.",
+    "Submit original plagiarism-free work on schedule; never pay a 'writing test fee' or 'account activation fee'."
   ]
 };
 
@@ -226,8 +278,48 @@ export const PROHT: [string, string][] = [
 ];
 
 export const PROH = /drug deal|traffick|prostitut|escort service|sexual service|contract kill|hitman|murder|assault|hack into|hacking into|ddos|terror|steal|shoplift|burglar|robbery|illegal weapon|gun deal|scam|phishing|identity theft|impersonat|blackmail|extort|child abuse|grooming|stalk|spy on|forge|counterfeit|fake id|fake certificate|launder|illegal gambl/i;
-export const REG = /doctor|nurse|nursing|medical|dental|pharmac|lawyer|advocate|legal|notary|lpg|gas cyl|security guard|herbal|traditional healing|casino|betting|gambl|lottery/i;
-export const PRO = /medical|legal|plumbing|electric|construction|masonry|gas |mechanic|security|healing|architect|surveyor|engineering|veterinary|financial|audit|trades|drivers|makanga/i;
+export const REG = /doctor|nurse|nursing|medical|dental|pharmac|lawyer|advocate|legal|notary|lpg|gas cyl|security guard|herbal|traditional healing|casino|betting|gambl|lottery|jobs abroad|visa|overseas/i;
+export const PRO = /medical|legal|plumbing|electric|construction|masonry|gas |mechanic|security|healing|architect|surveyor|engineering|veterinary|financial|audit|trades|drivers|makanga|jobs abroad/i;
+
+export const FEE_SCAM_RE =
+  /(?:registration|application|processing|visa|passport|clearance|training|onboarding|placement|agency|admin|administration|activation|account|verification|security|commitment|interview)\s+(?:fee|fees|deposit|deposits|charge|charges|payment)|(?:pay|send|deposit|transfer|mpesa|m-pesa)\s+(?:a\s+)?(?:fee|fees|deposit|ksh|kes|\d+)\s+(?:first|before|upfront|to apply|to book|to register|to qualify|for visa|for processing|for verification|for clearance|to unlock)|upfront\s+(?:fee|fees|payment|deposit|charge)|fee\s+required\s+to\s+apply|pay\s+to\s+(?:apply|get hired)/i;
+
+export function hasUpfrontFeeScam(text: string): boolean {
+  const s = (text || "").normalize("NFC").trim();
+  if (!s) return false;
+  return FEE_SCAM_RE.test(s);
+}
+
+export function normalizeCategoryName(cat: string): string {
+  return (cat || "").normalize("NFC").trim().replace(/\s+/g, " ");
+}
+
+export function categoryMatchesExact(a: string, b: string): boolean {
+  const na = normalizeCategoryName(a).toLowerCase();
+  const nb = normalizeCategoryName(b).toLowerCase();
+  return na.length > 0 && na === nb;
+}
+
+export function resolveExactCategory(
+  input: string,
+  approvedCustomTypes: readonly string[] = []
+): string | null {
+  const norm = normalizeCategoryName(input);
+  if (!norm) return null;
+  const lower = norm.toLowerCase();
+  for (const c of CATS) {
+    if (normalizeCategoryName(c[0]).toLowerCase() === lower) {
+      return c[0];
+    }
+  }
+  for (const custom of approvedCustomTypes) {
+    const cNorm = normalizeCategoryName(custom);
+    if (cNorm && cNorm.toLowerCase() === lower) {
+      return cNorm;
+    }
+  }
+  return null;
+}
 
 export const isPro = (g: { cat: string }) => PRO.test(g.cat);
 
@@ -262,7 +354,7 @@ export const FOLD: [string, string, string][] = [
   ["all","🗂️","All Gigs"],
   ["spam","⚠️","Spam"],
   ["trash","🗑️","Trash"],
-  ["sub","👑","Manage Subscription"]
+  ["sub","👑","Upgrade"]
 ];
 
 export const LANGS: [string, string][] = [
@@ -340,6 +432,173 @@ export interface GigRecord {
   replyToAddress?: string;
   hasUnreadReply?: boolean;
   createdAt?: number;
+  updatedAt?: number;
+}
+
+export type GigUrgencyStatusId =
+  | "open"
+  | "closing_soon"
+  | "starts_in"
+  | "filled"
+  | "expired"
+  | "cancelled";
+
+export interface GigUrgencyInfo {
+  status: GigUrgencyStatusId;
+  label: string;
+  tone: "green" | "orange" | "navy" | "red" | "grey";
+  isClosed: boolean;
+  canApply: boolean;
+  countdownText: string | null;
+  needsLiveTick: boolean;
+}
+
+function parseNairobiDateStartMs(dateStr: string, hour: number): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((dateStr || "").trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (!Number.isFinite(y) || !Number.isFinite(mo) || !Number.isFinite(d)) return null;
+  // Africa/Nairobi is fixed UTC+3
+  return Date.UTC(y, mo - 1, d, hour - 3, 0, 0, 0);
+}
+
+export function formatShortCountdown(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs >= 24) {
+    const days = Math.floor(hrs / 24);
+    const remH = hrs % 24;
+    return `${days}d ${remH}h`;
+  }
+  if (hrs >= 1) {
+    return `${hrs}h ${String(mins).padStart(2, "0")}m`;
+  }
+  return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
+export function getGigUrgencyStatus(
+  gig: Pick<GigRecord, "date" | "st" | "hrs" | "deadline" | "total" | "taken" | "cancel">,
+  nowMs = Date.now(),
+  remainOverride?: number,
+  isRemoved = false
+): GigUrgencyInfo {
+  const remain =
+    typeof remainOverride === "number"
+      ? remainOverride
+      : Math.max(0, Number(gig.total || 0) - Number(gig.taken || 0));
+
+  if (isRemoved || Number(gig.cancel || 0) > 0) {
+    return {
+      status: "cancelled",
+      label: "Cancelled",
+      tone: "red",
+      isClosed: true,
+      canApply: false,
+      countdownText: null,
+      needsLiveTick: false,
+    };
+  }
+
+  if (remain <= 0) {
+    return {
+      status: "filled",
+      label: "Filled",
+      tone: "red",
+      isClosed: true,
+      canApply: false,
+      countdownText: null,
+      needsLiveTick: false,
+    };
+  }
+
+  const startMs = parseNairobiDateStartMs(gig.date, Number(gig.st || 0));
+  const endMs = startMs !== null ? startMs + Math.max(1, Number(gig.hrs || 1)) * 3600_000 : null;
+  const deadlineMs = parseNairobiDateStartMs(gig.deadline || gig.date, 23);
+  const deadlineEndMs = deadlineMs !== null ? deadlineMs + 59 * 60_000 + 59_000 : null;
+  const todayIso = getToday(nowMs);
+
+  const isPast =
+    (endMs !== null && nowMs >= endMs && (!deadlineEndMs || nowMs >= deadlineEndMs)) ||
+    (gig.date < todayIso && (!gig.deadline || gig.deadline < todayIso));
+
+  if (isPast) {
+    return {
+      status: "expired",
+      label: "Expired",
+      tone: "grey",
+      isClosed: true,
+      canApply: false,
+      countdownText: null,
+      needsLiveTick: false,
+    };
+  }
+
+  const soonMs = 2 * 3600_000;
+  const dayMs = 24 * 3600_000;
+  if (startMs !== null && nowMs < startMs && startMs - nowMs <= soonMs) {
+    const cd = formatShortCountdown(startMs - nowMs);
+    return {
+      status: "closing_soon",
+      label: `Closing soon · ${cd}`,
+      tone: "orange",
+      isClosed: false,
+      canApply: true,
+      countdownText: cd,
+      needsLiveTick: true,
+    };
+  }
+
+  if (deadlineEndMs !== null && nowMs < deadlineEndMs && deadlineEndMs - nowMs <= soonMs) {
+    const cd = formatShortCountdown(deadlineEndMs - nowMs);
+    return {
+      status: "closing_soon",
+      label: `Closing soon · ${cd}`,
+      tone: "orange",
+      isClosed: false,
+      canApply: true,
+      countdownText: cd,
+      needsLiveTick: true,
+    };
+  }
+
+  if (remain === 1) {
+    return {
+      status: "closing_soon",
+      label: "Closing soon · 1 spot left",
+      tone: "orange",
+      isClosed: false,
+      canApply: true,
+      countdownText: null,
+      needsLiveTick: false,
+    };
+  }
+
+  if (startMs !== null && nowMs < startMs && startMs - nowMs <= dayMs) {
+    const cd = formatShortCountdown(startMs - nowMs);
+    return {
+      status: "starts_in",
+      label: `Starts in ${cd}`,
+      tone: "navy",
+      isClosed: false,
+      canApply: true,
+      countdownText: cd,
+      needsLiveTick: true,
+    };
+  }
+
+  return {
+    status: "open",
+    label: "Open",
+    tone: "green",
+    isClosed: false,
+    canApply: true,
+    countdownText: null,
+    needsLiveTick: false,
+  };
 }
 
 export function getGigOwnerAddress(g: Pick<GigRecord, "emp" | "replyToAddress" | "ownerEmail">): string {
@@ -350,16 +609,15 @@ export function getGigOwnerAddress(g: Pick<GigRecord, "emp" | "replyToAddress" |
 }
 
 const NON_GIG_SPAM_RE = /win a free|lottery|jackpot|crypto giveaway|bitcoin doubler|forex signal|romance chat|dating match|unsubscribe newsletter|hot singles|free airtime|claim your prize|promo newsletter|gossip digest|click to claim|casino bonus/i;
-const GIG_JOB_RE = /\b(gig|gigs|job|jobs|work|task|tasks|tasker|hire|hiring|apply|shift|wage|pay|paid|salary|ksh|kes|hour|hrs|daily|weekly|monthly|fixed|assist|assistant|attendant|clean|cleaner|cleaning|deliver|delivery|courier|driver|driving|makanga|turn boy|guard|security|repair|plumb|plumbing|electric|electrical|paint|painter|masonry|mechanic|cook|cater|catering|waiter|waitress|tutor|teach|care|nurse|medical|legal|farm|laundry|pet|dog|moving|relocat|design|write|writing|code|coding|tech|data|research|marketing|sales|event|host|usher|dj|photo|video|salon|hair|tailor|shop|office|warehouse|service|errand|queue|pickup|install|supply|rent|booking|available|wanted|needed|required|staff|worker|helpers?)\b/i;
+const GIG_JOB_RE = /\b(gig|gigs|job|jobs|work|task|tasks|tasker|hire|hiring|apply|shift|wage|pay|paid|salary|ksh|kes|hour|hrs|daily|weekly|monthly|fixed|assist|assistant|attendant|clean|cleaner|cleaning|deliver|delivery|courier|driver|driving|makanga|turn boy|guard|security|repair|plumb|plumbing|electric|electrical|paint|painter|masonry|mechanic|cook|cater|catering|waiter|waitress|tutor|teach|care|nurse|medical|legal|farm|laundry|pet|dog|moving|relocat|design|write|writing|article|copywriting|blog|proofread|remote|abroad|code|coding|tech|data|research|marketing|sales|event|host|usher|dj|photo|video|salon|hair|tailor|shop|office|warehouse|service|errand|queue|pickup|install|supply|rent|booking|available|wanted|needed|required|staff|worker|helpers?)\b/i;
 
 export function isGigOrJobRelated(text: string, cat = ""): boolean {
   const combined = `${cat} ${text}`.trim();
   if (!combined) return false;
   if (NON_GIG_SPAM_RE.test(text)) return false;
   if (GIG_JOB_RE.test(text)) return true;
-  // Also accept if category matches a known non-"Other Gigs" gig category and text has substance
-  const cleanCat = cat.trim();
-  if (cleanCat && cleanCat !== "Other Gigs" && CATS.some((c) => c[0].toLowerCase() === cleanCat.toLowerCase()) && text.trim().length >= 20) {
+  const cleanCat = normalizeCategoryName(cat);
+  if (cleanCat && cleanCat !== "Other Gigs" && CATS.some((c) => normalizeCategoryName(c[0]).toLowerCase() === cleanCat.toLowerCase()) && text.trim().length >= 20) {
     return true;
   }
   return false;
@@ -440,7 +698,7 @@ function mk(
     deadline: date,
     verified: R() > 0.3,
     rating: +(3.6 + R() * 1.4).toFixed(1),
-    terms: "Paid within 48h of completion via Gigmails Wallet (M-Pesa when connected).",
+    terms: "Paid within 48h of completion via M-Pesa.",
     contact:
       "07" +
       (10000000 + (Math.abs([...id].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) | 0, 7)) % 89999999)) +
@@ -459,18 +717,20 @@ function mk(
   };
 }
 
-export function seedGigs(): GigRecord[] {
+export function seedGigs(now = Date.now()): GigRecord[] {
   const R = rng(7);
   const E = [
     "Savanna Logistics","Jambo Hardware","Mama Pima Kitchen","Rafiki Care","Safari Events",
     "Kenya Fresh Farms","BlueLine Movers","Pixel Studio","BrightMinds Tutors","Urban Homes",
     "SparkClean","PawPals","QuickDrop","TechPro","HomeFix","SecurePro","CarePlus"
   ];
+  const d0 = addNairobiDays(0, now);
+  const d1 = addNairobiDays(1, now);
   const initial: [string, number, string, string, string, string, string, number, number, number, number, number][] = [
-    ["G-1001", 12, "Westlands Supermarket", "Shop attendant required", "Assist customers and manage shelves.", "Westlands, Nairobi", "2026-12-15", 8, 9, 1200, 2, 0],
-    ["G-1002", 9, "City Fashion Store", "Retail sales assistant", "Help customers with purchases.", "Nairobi CBD", "2026-12-15", 10, 9, 1000, 1, 0],
-    ["G-1003", 12, "Greenmart Stores", "Supermarket assistant", "Assist at checkout counters.", "Kilimani", "2026-12-15", 9, 9, 1500, 2, 2],
-    ["G-1004", 37, "Express Mini Mart", "Night shop attendant", "Night shift at Express Mini Mart.", "Ngara", "2026-12-16", 18, 12, 1800, 3, 0]
+    ["G-1001", 12, "Westlands Supermarket", "Shop attendant required", "Assist customers and manage shelves.", "Westlands, Nairobi", d0, 8, 9, 1200, 2, 0],
+    ["G-1002", 9, "City Fashion Store", "Retail sales assistant", "Help customers with purchases.", "Nairobi CBD", d0, 10, 9, 1000, 1, 0],
+    ["G-1003", 12, "Greenmart Stores", "Supermarket assistant", "Assist at checkout counters.", "Kilimani", d0, 9, 9, 1500, 2, 2],
+    ["G-1004", 37, "Express Mini Mart", "Night shop attendant", "Night shift at Express Mini Mart.", "Ngara", d1, 18, 12, 1800, 3, 0]
   ];
   const g: GigRecord[] = initial.map((x) =>
     mk(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11], R)
@@ -480,7 +740,7 @@ export function seedGigs(): GigRecord[] {
       const h = [6, 7, 8, 9, 10, 12, 18][Math.floor(R() * 7)];
       const hr = [4, 5, 6, 8, 9, 12][Math.floor(R() * 6)];
       const tot = 1 + Math.floor(R() * 6);
-      const d = k === 2 && i % 7 === 0 ? 11 : 14 + ((i + k) % 6);
+      const dayOffset = k === 2 && i % 7 === 0 ? -2 : (i + k) % 6;
       g.push(
         mk(
           "G-" + (2000 + i * 3 + k),
@@ -489,7 +749,7 @@ export function seedGigs(): GigRecord[] {
           ["Urgent ", "Reliable ", "Experienced "][k] + c[0].replace(/ gigs$/i, "").toLowerCase() + " help",
           "Short-term " + c[0].replace(/ gigs$/i, "").toLowerCase() + " assignment. " + c[3] + " preferred.",
           LOCS[Math.floor(R() * LOCS.length)],
-          "2026-12-" + String(d).padStart(2, "0"),
+          addNairobiDays(dayOffset, now),
           h,
           hr,
           Math.round((c[2] * (0.8 + R() * 0.5)) / 50) * 50,

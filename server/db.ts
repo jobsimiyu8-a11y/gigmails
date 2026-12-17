@@ -1,8 +1,13 @@
 import {
   ADM,
+  APPLY_BASE_LIMIT,
+  APPLY_BOOST_EXTRA,
+  APPLY_BOOST_PRICE,
+  APPLY_WINDOW_HOURS,
   RETENTION_MS,
   SPAM_RETENTION_MS,
   TRASH_RETENTION_MS,
+  WORKER_PLAN_PRICE,
   getToday,
   seedGigs,
 } from "../src/shared/gigmailsData.ts";
@@ -33,10 +38,394 @@ export interface SyncDatabaseAdapter {
 let activeDb: SyncDatabaseAdapter | null = null;
 let activeTxRunner: (<T>(fn: () => T) => T) | null = null;
 
+// ================= SHORT-TTL IN-MEMORY CACHES =================
+export interface CachedSessionUser {
+  email: string;
+  name: string;
+  gender: string;
+  admin: boolean;
+  expiresAt: number;
+  cachedAt: number;
+}
+
+const CACHE_TTL_MS = 30_000;
+const SESSION_CACHE_TTL_MS = 15_000;
+
+const sessionCache = new Map<string, CachedSessionUser>();
+let paynumCache: { value: string; cachedAt: number } | null = null;
+let verifiedEmployersCache: { value: string[]; cachedAt: number } | null = null;
+let approvedTypesCache: { value: { n: string; ds: string; sc: string }[]; cachedAt: number } | null = null;
+let removedGigIdsCache: { value: string[]; cachedAt: number } | null = null;
+let applySettingsCache: {
+  value: { windowHours: number; baseLimit: number; boostPrice: number; boostExtra: number };
+  cachedAt: number;
+} | null = null;
+const unreadNotifCache = new Map<string, { count: number; cachedAt: number }>();
+
+export function clearAllCaches(): void {
+  sessionCache.clear();
+  paynumCache = null;
+  verifiedEmployersCache = null;
+  approvedTypesCache = null;
+  removedGigIdsCache = null;
+  applySettingsCache = null;
+  unreadNotifCache.clear();
+}
+
+export function getCachedSession(tokenHash: string, now = Date.now()): CachedSessionUser | null {
+  const entry = sessionCache.get(tokenHash);
+  if (!entry) return null;
+  if (entry.expiresAt <= now || now - entry.cachedAt > SESSION_CACHE_TTL_MS) {
+    sessionCache.delete(tokenHash);
+    return null;
+  }
+  return entry;
+}
+
+export function setCachedSession(tokenHash: string, user: Omit<CachedSessionUser, "cachedAt">): void {
+  if (sessionCache.size > 500) {
+    sessionCache.clear();
+  }
+  sessionCache.set(tokenHash, { ...user, cachedAt: Date.now() });
+}
+
+export function invalidateSessionByToken(tokenHash: string): void {
+  sessionCache.delete(tokenHash);
+}
+
+export function invalidateSessionsByEmail(email: string): void {
+  for (const [k, v] of sessionCache.entries()) {
+    if (v.email === email) {
+      sessionCache.delete(k);
+    }
+  }
+}
+
+export function revokeUserSessions(email: string): void {
+  db.prepare("DELETE FROM sessions WHERE user_email = ?").run(email);
+  db.prepare("DELETE FROM ws_tickets WHERE user_email = ?").run(email);
+  invalidateSessionsByEmail(email);
+}
+
+export function invalidatePaynumCache(): void {
+  paynumCache = null;
+}
+
+export function invalidateVerifiedEmployersCache(): void {
+  verifiedEmployersCache = null;
+}
+
+export function invalidateApprovedTypesCache(): void {
+  approvedTypesCache = null;
+}
+
+export function invalidateRemovedGigIdsCache(): void {
+  removedGigIdsCache = null;
+}
+
+export function invalidateApplySettingsCache(): void {
+  applySettingsCache = null;
+}
+
+export function invalidateUnreadCountCache(email?: string): void {
+  if (email) {
+    unreadNotifCache.delete(email);
+  } else {
+    unreadNotifCache.clear();
+  }
+}
+
+export function getPaynumCached(): string {
+  const now = Date.now();
+  if (paynumCache && now - paynumCache.cachedAt < CACHE_TTL_MS) {
+    return paynumCache.value;
+  }
+  const row = db
+    .prepare("SELECT value FROM system_settings WHERE key = 'paynum'")
+    .get() as { value: string } | undefined;
+  const value = row?.value || "";
+  paynumCache = { value, cachedAt: now };
+  return value;
+}
+
+export function getApplySettingsCached(): {
+  windowHours: number;
+  baseLimit: number;
+  boostPrice: number;
+  boostExtra: number;
+} {
+  const now = Date.now();
+  if (applySettingsCache && now - applySettingsCache.cachedAt < CACHE_TTL_MS) {
+    return applySettingsCache.value;
+  }
+  const rows = db
+    .prepare(
+      "SELECT key, value FROM system_settings WHERE key IN ('apply_window_hours', 'apply_base_limit', 'apply_boost_price', 'apply_boost_extra')"
+    )
+    .all() as { key: string; value: string }[];
+  const map = new Map(rows.map((r) => [r.key, Number(r.value)]));
+  const clamp = (val: number | undefined, fallback: number, min: number, max: number) =>
+    typeof val === "number" && Number.isFinite(val) && val >= min && val <= max
+      ? Math.round(val)
+      : fallback;
+
+  const value = {
+    windowHours: clamp(map.get("apply_window_hours"), APPLY_WINDOW_HOURS, 1, 168),
+    baseLimit: clamp(map.get("apply_base_limit"), APPLY_BASE_LIMIT, 1, 100),
+    boostPrice: clamp(map.get("apply_boost_price"), APPLY_BOOST_PRICE, 1, 10000),
+    boostExtra: clamp(map.get("apply_boost_extra"), APPLY_BOOST_EXTRA, 1, 200),
+  };
+  applySettingsCache = { value, cachedAt: now };
+  return value;
+}
+
+export interface ApplyQuotaInfo {
+  used: number;
+  baseLimit: number;
+  boostExtra: number;
+  limit: number;
+  remaining: number;
+  resetsAt: number;
+  windowHours: number;
+  boostPrice: number;
+  boostExtraPerPack: number;
+  unlimited: boolean;
+}
+
+export function getUserApplyQuota(
+  email: string,
+  isAdmin = false,
+  now = Date.now()
+): ApplyQuotaInfo {
+  const cfg = getApplySettingsCached();
+  const windowMs = cfg.windowHours * 3600_000;
+  const since = now - windowMs;
+
+  const appStats = db
+    .prepare(
+      "SELECT COUNT(*) as c, MIN(created_at) as oldest FROM applications WHERE user_email = ? AND created_at >= ?"
+    )
+    .get(email, since) as { c: number; oldest: number | null } | undefined;
+
+  const used = Number(appStats?.c || 0);
+  const oldest = appStats?.oldest ? Number(appStats.oldest) : now;
+  const resetsAt = used > 0 ? oldest + windowMs : now + windowMs;
+
+  const boostRow = db
+    .prepare(
+      "SELECT COALESCE(SUM(extra_limit), 0) as total_extra FROM apply_boosts WHERE user_email = ? AND expires_at > ?"
+    )
+    .get(email, now) as { total_extra: number } | undefined;
+  const boostExtra = Number(boostRow?.total_extra || 0);
+  const limit = cfg.baseLimit + boostExtra;
+
+  return {
+    used,
+    baseLimit: cfg.baseLimit,
+    boostExtra,
+    limit,
+    remaining: isAdmin ? 9999 : Math.max(0, limit - used),
+    resetsAt,
+    windowHours: cfg.windowHours,
+    boostPrice: cfg.boostPrice,
+    boostExtraPerPack: cfg.boostExtra,
+    unlimited: isAdmin,
+  };
+}
+
+export function getVerifiedEmployersCached(): string[] {
+  const now = Date.now();
+  if (verifiedEmployersCache && now - verifiedEmployersCache.cachedAt < CACHE_TTL_MS) {
+    return verifiedEmployersCache.value;
+  }
+  const rows = db.prepare("SELECT employer_name FROM verified_employers").all() as {
+    employer_name: string;
+  }[];
+  const value = rows.map((r) => r.employer_name);
+  verifiedEmployersCache = { value, cachedAt: now };
+  return value;
+}
+
+export function getApprovedCustomTypesCached(): { n: string; ds: string; sc: string }[] {
+  const now = Date.now();
+  if (approvedTypesCache && now - approvedTypesCache.cachedAt < CACHE_TTL_MS) {
+    return approvedTypesCache.value;
+  }
+  const rows = db
+    .prepare(
+      "SELECT name, description, super_cat FROM custom_gig_types WHERE status = 'Approved' ORDER BY created_at ASC"
+    )
+    .all() as { name: string; description: string; super_cat: string }[];
+  const value = rows.map((t) => ({ n: t.name, ds: t.description, sc: t.super_cat }));
+  approvedTypesCache = { value, cachedAt: now };
+  return value;
+}
+
+export function getRemovedGigIdsCached(): string[] {
+  const now = Date.now();
+  if (removedGigIdsCache && now - removedGigIdsCache.cachedAt < CACHE_TTL_MS) {
+    return removedGigIdsCache.value;
+  }
+  const rows = db
+    .prepare("SELECT id FROM gigs WHERE removed_by_admin = 1")
+    .all() as { id: string }[];
+  const value = rows.map((r) => r.id);
+  removedGigIdsCache = { value, cachedAt: now };
+  return value;
+}
+
+export function getUnreadNotificationCountCached(email: string): number {
+  const now = Date.now();
+  const entry = unreadNotifCache.get(email);
+  if (entry && now - entry.cachedAt < 20_000) {
+    return entry.count;
+  }
+  const row = db
+    .prepare("SELECT COUNT(*) as c FROM notifications WHERE to_email = ? AND is_read = 0")
+    .get(email) as { c: number } | undefined;
+  const count = Number(row?.c || 0);
+  if (unreadNotifCache.size > 500) {
+    unreadNotifCache.clear();
+  }
+  unreadNotifCache.set(email, { count, cachedAt: now });
+  return count;
+}
+
+// ================= FIREWALL & RATE LIMIT HELPERS =================
+export interface BlockedIpInfo {
+  ip: string;
+  reason: string;
+  strikes: number;
+  blockedUntil: number;
+  manual: boolean;
+  lastPath: string;
+  updatedAt: number;
+}
+
+export function getActiveIpBlock(ip: string, now = Date.now()): BlockedIpInfo | null {
+  if (!ip || ip === "unknown") return null;
+  const row = db
+    .prepare(
+      "SELECT ip, reason, strikes, blocked_until, manual, last_path, updated_at FROM blocked_ips WHERE ip = ?"
+    )
+    .get(ip) as
+    | {
+        ip: string;
+        reason: string;
+        strikes: number;
+        blocked_until: number;
+        manual: number;
+        last_path: string;
+        updated_at: number;
+      }
+    | undefined;
+  if (!row) return null;
+  const isManual = Number(row.manual) === 1;
+  const blockedUntil = Number(row.blocked_until || 0);
+  if (!isManual && blockedUntil <= now) {
+    return null;
+  }
+  return {
+    ip: row.ip,
+    reason: row.reason,
+    strikes: Number(row.strikes || 1),
+    blockedUntil,
+    manual: isManual,
+    lastPath: row.last_path || "",
+    updatedAt: Number(row.updated_at || now),
+  };
+}
+
+export function recordIpStrike(
+  ip: string,
+  reason: string,
+  path: string,
+  immediateBlock = false,
+  now = Date.now()
+): { blocked: boolean; blockedUntil: number; strikes: number } {
+  if (!ip || ip === "unknown") {
+    return { blocked: false, blockedUntil: 0, strikes: 0 };
+  }
+  const existing = db
+    .prepare("SELECT strikes, blocked_until, manual FROM blocked_ips WHERE ip = ?")
+    .get(ip) as { strikes: number; blocked_until: number; manual: number } | undefined;
+  const prevStrikes = existing ? Number(existing.strikes || 0) : 0;
+  const strikes = prevStrikes + 1;
+  const isManual = existing ? Number(existing.manual) === 1 : false;
+
+  // Exponential backoff: 1st block 5m -> 15m -> 1h -> 6h -> 24h max
+  let blockedUntil = existing ? Number(existing.blocked_until || 0) : 0;
+  if (immediateBlock || strikes >= 3) {
+    const expStep = Math.max(0, immediateBlock ? strikes - 1 : strikes - 3);
+    const durations = [5 * 60_000, 15 * 60_000, 60 * 60_000, 6 * 3600_000, 24 * 3600_000];
+    const dur = durations[Math.min(expStep, durations.length - 1)];
+    blockedUntil = Math.max(blockedUntil, now + dur);
+  }
+
+  db.prepare(
+    `INSERT INTO blocked_ips (ip, reason, strikes, blocked_until, manual, last_path, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+     ON CONFLICT(ip) DO UPDATE SET
+       reason = excluded.reason,
+       strikes = excluded.strikes,
+       blocked_until = MAX(blocked_ips.blocked_until, excluded.blocked_until),
+       last_path = excluded.last_path,
+       updated_at = excluded.updated_at`
+  ).run(ip, reason.slice(0, 180), strikes, blockedUntil, path.slice(0, 160), now, now);
+
+  return {
+    blocked: isManual || blockedUntil > now,
+    blockedUntil,
+    strikes,
+  };
+}
+
+export function consumeRateLimit(
+  bucketKey: string,
+  maxRequests: number,
+  windowMs: number,
+  now = Date.now()
+): { allowed: boolean; count: number; remaining: number; resetAt: number } {
+  const row = db
+    .prepare("SELECT count, reset_at FROM rate_limits WHERE bucket_key = ?")
+    .get(bucketKey) as { count: number; reset_at: number } | undefined;
+
+  if (!row || Number(row.reset_at) <= now) {
+    const resetAt = now + windowMs;
+    db.prepare(
+      `INSERT INTO rate_limits (bucket_key, count, reset_at)
+       VALUES (?, 1, ?)
+       ON CONFLICT(bucket_key) DO UPDATE SET count = 1, reset_at = excluded.reset_at`
+    ).run(bucketKey, resetAt);
+    return {
+      allowed: true,
+      count: 1,
+      remaining: Math.max(0, maxRequests - 1),
+      resetAt,
+    };
+  }
+
+  const nextCount = Number(row.count) + 1;
+  db.prepare("UPDATE rate_limits SET count = ? WHERE bucket_key = ?").run(
+    nextCount,
+    bucketKey
+  );
+  const resetAt = Number(row.reset_at);
+  return {
+    allowed: nextCount <= maxRequests,
+    count: nextCount,
+    remaining: Math.max(0, maxRequests - nextCount),
+    resetAt,
+  };
+}
+
 export function setDatabase(
   adapter: SyncDatabaseAdapter,
   txRunner?: <T>(fn: () => T) => T
 ): void {
+  if (activeDb !== adapter) {
+    clearAllCaches();
+  }
   activeDb = adapter;
   activeTxRunner = txRunner || null;
 }
@@ -216,7 +605,11 @@ export function deleteGigCascade(gigId: string): boolean {
   db.prepare("DELETE FROM messages WHERE gig_id = ?").run(gigId);
   db.prepare("DELETE FROM gig_translations WHERE gig_id = ?").run(gigId);
   const deleted = db.prepare("DELETE FROM gigs WHERE id = ? RETURNING id").all(gigId);
-  return deleted.length > 0;
+  if (deleted.length > 0) {
+    invalidateRemovedGigIdsCache();
+    return true;
+  }
+  return false;
 }
 
 export function initSchema(): void {
@@ -294,13 +687,15 @@ export function initSchema(): void {
       publish_status TEXT NOT NULL DEFAULT 'published',
       spam_routed INTEGER NOT NULL DEFAULT 0,
       spam_at INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS user_gig_flags (
       user_email TEXT NOT NULL,
       gig_id TEXT NOT NULL,
       starred INTEGER NOT NULL DEFAULT 0,
+      archived INTEGER NOT NULL DEFAULT 0,
       snoozed_until INTEGER NOT NULL DEFAULT 0,
       in_trash INTEGER NOT NULL DEFAULT 0,
       trashed_at INTEGER NOT NULL DEFAULT 0,
@@ -346,6 +741,7 @@ export function initSchema(): void {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_email TEXT NOT NULL,
       data_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL DEFAULT 0,
       updated_at INTEGER NOT NULL,
       FOREIGN KEY (user_email) REFERENCES users(email) ON DELETE CASCADE
     );
@@ -376,9 +772,21 @@ export function initSchema(): void {
       pay_day TEXT NOT NULL,
       status TEXT NOT NULL,
       plan_type TEXT NOT NULL DEFAULT 'worker',
-      amount INTEGER NOT NULL DEFAULT 10,
+      amount INTEGER NOT NULL DEFAULT ${WORKER_PLAN_PRICE},
       billing_cycle TEXT NOT NULL DEFAULT '12h',
       until_ts INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (user_email) REFERENCES users(email) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS apply_boosts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_email TEXT NOT NULL,
+      payment_id TEXT NOT NULL,
+      extra_limit INTEGER NOT NULL DEFAULT ${APPLY_BOOST_EXTRA},
+      window_start INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
       created_at INTEGER NOT NULL,
       FOREIGN KEY (user_email) REFERENCES users(email) ON DELETE CASCADE
     );
@@ -434,29 +842,79 @@ export function initSchema(): void {
       reset_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS rate_limits (
+      bucket_key TEXT PRIMARY KEY,
+      count INTEGER NOT NULL,
+      reset_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS login_attempts (
+      attempt_key TEXT PRIMARY KEY,
+      failures INTEGER NOT NULL DEFAULT 0,
+      locked_until INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS blocked_ips (
+      ip TEXT PRIMARY KEY,
+      reason TEXT NOT NULL DEFAULT '',
+      strikes INTEGER NOT NULL DEFAULT 1,
+      blocked_until INTEGER NOT NULL DEFAULT 0,
+      manual INTEGER NOT NULL DEFAULT 0,
+      last_path TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ws_tickets (
+      ticket_hash TEXT PRIMARY KEY,
+      user_email TEXT NOT NULL,
+      is_admin INTEGER NOT NULL DEFAULT 0,
+      expires_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS notification_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      gig_id TEXT NOT NULL,
+      last_email TEXT NOT NULL DEFAULT '',
+      payload_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_gigs_created_at ON gigs(created_at);
     CREATE INDEX IF NOT EXISTS idx_gigs_work_date ON gigs(work_date);
     CREATE INDEX IF NOT EXISTS idx_gigs_cat ON gigs(cat);
     CREATE INDEX IF NOT EXISTS idx_gigs_owner_email ON gigs(owner_email);
     CREATE INDEX IF NOT EXISTS idx_gigs_status_spam ON gigs(publish_status, spam_routed, removed_by_admin);
+    CREATE INDEX IF NOT EXISTS idx_gigs_pub_spam_date ON gigs(publish_status, spam_routed, work_date);
     CREATE INDEX IF NOT EXISTS idx_sessions_user_email ON sessions(user_email);
     CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
     CREATE INDEX IF NOT EXISTS idx_flags_user_email ON user_gig_flags(user_email);
     CREATE INDEX IF NOT EXISTS idx_flags_snooze ON user_gig_flags(snoozed_until);
     CREATE INDEX IF NOT EXISTS idx_apps_user_email ON applications(user_email);
     CREATE INDEX IF NOT EXISTS idx_apps_gig_id ON applications(gig_id);
+    CREATE INDEX IF NOT EXISTS idx_apps_user_gig ON applications(user_email, gig_id);
+    CREATE INDEX IF NOT EXISTS idx_apps_created_at ON applications(user_email, created_at);
+    CREATE INDEX IF NOT EXISTS idx_apps_updated_at ON applications(updated_at);
     CREATE INDEX IF NOT EXISTS idx_msgs_gig_created ON messages(gig_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_msgs_recipient ON messages(recipient_email);
+    CREATE INDEX IF NOT EXISTS idx_msgs_created_at ON messages(created_at);
     CREATE INDEX IF NOT EXISTS idx_notifs_to_created ON notifications(to_email, created_at);
+    CREATE INDEX IF NOT EXISTS idx_notifs_to_read ON notifications(to_email, is_read);
     CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_email, created_at);
+    CREATE INDEX IF NOT EXISTS idx_payments_user_status ON payments(user_email, status);
     CREATE INDEX IF NOT EXISTS idx_payments_code ON payments(code);
+    CREATE INDEX IF NOT EXISTS idx_apply_boosts_user ON apply_boosts(user_email, expires_at);
+    CREATE INDEX IF NOT EXISTS idx_ws_tickets_exp ON ws_tickets(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_blocked_ips_until ON blocked_ips(blocked_until);
+    CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at);
   `);
 
   const schemaVer = db
     .prepare("SELECT value FROM system_settings WHERE key = 'schema_version'")
     .get() as { value: string } | undefined;
 
-  if (schemaVer?.value !== "2") {
+  if (schemaVer?.value !== "4") {
     const alterStmts = [
       "ALTER TABLE gigs ADD COLUMN recipient_email TEXT NOT NULL DEFAULT 'gigmails@gigmails.com'",
       "ALTER TABLE gigs ADD COLUMN scheduled_at INTEGER NOT NULL DEFAULT 0",
@@ -472,9 +930,13 @@ export function initSchema(): void {
       "ALTER TABLE users ADD COLUMN sub_until INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE gigs ADD COLUMN spam_at INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE user_gig_flags ADD COLUMN spam_at INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE user_gig_flags ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE drafts ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE payments ADD COLUMN plan_type TEXT NOT NULL DEFAULT 'worker'",
-      "ALTER TABLE payments ADD COLUMN amount INTEGER NOT NULL DEFAULT 10",
+      `ALTER TABLE payments ADD COLUMN amount INTEGER NOT NULL DEFAULT ${WORKER_PLAN_PRICE}`,
       "ALTER TABLE payments ADD COLUMN billing_cycle TEXT NOT NULL DEFAULT '12h'",
+      "ALTER TABLE gigs ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE payments ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
     ];
     for (const sql of alterStmts) {
       try {
@@ -491,14 +953,85 @@ export function initSchema(): void {
       `UPDATE gigs SET spam_at = created_at WHERE spam_routed = 1 AND spam_at = 0`
     ).run();
     db.prepare(
+      `UPDATE gigs SET updated_at = created_at WHERE updated_at = 0`
+    ).run();
+    db.prepare(
+      `UPDATE drafts SET created_at = updated_at WHERE created_at = 0`
+    ).run();
+    db.prepare(
+      `UPDATE payments SET updated_at = created_at WHERE updated_at = 0`
+    ).run();
+    db.prepare(
       `UPDATE user_gig_flags SET spam_at = ? WHERE in_spam = 1 AND spam_at = 0`
     ).run(Date.now());
 
     db.prepare(
-      `INSERT INTO system_settings (key, value) VALUES ('schema_version', '2')
-       ON CONFLICT(key) DO UPDATE SET value = '2'`
+      `INSERT INTO system_settings (key, value) VALUES ('schema_version', '4')
+       ON CONFLICT(key) DO UPDATE SET value = '4'`
     ).run();
   }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_gigs_updated_at ON gigs(updated_at);
+    CREATE INDEX IF NOT EXISTS idx_payments_updated_at ON payments(updated_at);
+  `);
+}
+
+function upsertSampleGigs(now: number, sysEmail: string): void {
+  const samples = seedGigs(now);
+  const insert = db.prepare(`
+    INSERT INTO gigs (
+      id, owner_email, kind, cat, emp, title, desc, loc, country, county, town, estate,
+      work_date, start_hour, end_hour, hrs, pay, basis, total, taken, skills, exp, docs,
+      deadline, verified, rating, terms, contact, about, expect, vis, is_sample, cancelled,
+      removed_by_admin, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      cat = excluded.cat,
+      work_date = excluded.work_date,
+      deadline = excluded.deadline,
+      created_at = excluded.created_at,
+      updated_at = excluded.updated_at
+  `);
+  runTransaction(() => {
+    for (const g of samples) {
+      insert.run(
+        g.id,
+        sysEmail,
+        g.kind || "task",
+        g.cat,
+        g.emp,
+        g.title,
+        g.desc,
+        g.loc,
+        g.country,
+        g.county,
+        g.town,
+        g.estate,
+        g.date,
+        g.st,
+        g.en,
+        g.hrs,
+        g.pay,
+        g.basis,
+        g.total,
+        g.taken,
+        g.skills,
+        g.exp,
+        g.docs,
+        g.deadline,
+        g.verified ? 1 : 0,
+        g.rating,
+        g.terms,
+        g.contact,
+        g.about,
+        g.expect,
+        "Public",
+        now,
+        now
+      );
+    }
+  });
 }
 
 export async function seedInitialData(getEnv?: () => AppEnv): Promise<void> {
@@ -524,55 +1057,10 @@ export async function seedInitialData(getEnv?: () => AppEnv): Promise<void> {
     ).run(ADM, "Admin", "", salt, pwdHash, now);
   }
 
-  const countRow = db.prepare("SELECT COUNT(*) as c FROM gigs WHERE is_sample = 1").get() as { c: number };
-  if (countRow.c === 0) {
-    const samples = seedGigs();
-    const insert = db.prepare(`
-      INSERT OR IGNORE INTO gigs (
-        id, owner_email, kind, cat, emp, title, desc, loc, country, county, town, estate,
-        work_date, start_hour, end_hour, hrs, pay, basis, total, taken, skills, exp, docs,
-        deadline, verified, rating, terms, contact, about, expect, vis, is_sample, cancelled,
-        removed_by_admin, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?)
-    `);
-    runTransaction(() => {
-      for (const g of samples) {
-        insert.run(
-          g.id,
-          sysEmail,
-          g.kind || "task",
-          g.cat,
-          g.emp,
-          g.title,
-          g.desc,
-          g.loc,
-          g.country,
-          g.county,
-          g.town,
-          g.estate,
-          g.date,
-          g.st,
-          g.en,
-          g.hrs,
-          g.pay,
-          g.basis,
-          g.total,
-          g.taken,
-          g.skills,
-          g.exp,
-          g.docs,
-          g.deadline,
-          g.verified ? 1 : 0,
-          g.rating,
-          g.terms,
-          g.contact,
-          g.about,
-          g.expect,
-          "Public",
-          now
-        );
-      }
-    });
+  const countRow = db.prepare("SELECT COUNT(*) as c FROM gigs WHERE is_sample = 1 AND spam_routed = 0").get() as { c: number };
+  const sampleCountTarget = seedGigs(now).length;
+  if (countRow.c < sampleCountTarget) {
+    upsertSampleGigs(now, sysEmail);
   }
 
   const spamSeeded = db
@@ -584,8 +1072,8 @@ export async function seedInitialData(getEnv?: () => AppEnv): Promise<void> {
         id, owner_email, kind, cat, emp, title, desc, loc, country, county, town, estate,
         work_date, start_hour, end_hour, hrs, pay, basis, total, taken, skills, exp, docs,
         deadline, verified, rating, terms, contact, about, expect, vis, is_sample, cancelled,
-        removed_by_admin, recipient_email, scheduled_at, publish_status, spam_routed, spam_at, created_at
-      ) VALUES (?, ?, 'task', 'Other Gigs', ?, ?, ?, 'Online', 'Kenya', 'Nairobi', 'Nairobi CBD', 'Central', ?, 9, 1, 1, 0, 'fixed assignment', 1, 0, 'None', 'None', 'None', ?, 0, 0, 'Filtered as non-gig spam', '', ?, ?, 'Public', 1, 0, 0, 'gigmails@gigmails.com', 0, 'published', 1, ?, ?)
+        removed_by_admin, recipient_email, scheduled_at, publish_status, spam_routed, spam_at, created_at, updated_at
+      ) VALUES (?, ?, 'task', 'Other Gigs', ?, ?, ?, 'Online', 'Kenya', 'Nairobi', 'Nairobi CBD', 'Central', ?, 9, 1, 1, 0, 'fixed assignment', 1, 0, 'None', 'None', 'None', ?, 0, 0, 'Filtered as non-gig spam', '', ?, ?, 'Public', 1, 0, 0, 'gigmails@gigmails.com', 0, 'published', 1, ?, ?, ?)
     `);
     insertSpam.run(
       "SPAM-1001",
@@ -597,6 +1085,7 @@ export async function seedInitialData(getEnv?: () => AppEnv): Promise<void> {
       today,
       "This message was not gig or job related and was routed automatically to Spam.",
       "Non-gig content stays out of the Gigmails Inbox.",
+      now,
       now,
       now
     );
@@ -611,6 +1100,7 @@ export async function seedInitialData(getEnv?: () => AppEnv): Promise<void> {
       "Gigmails is strictly for gigs and jobs. Unrelated messages go straight to Spam.",
       "Spam messages are cleaned globally within 3 hours.",
       now,
+      now,
       now
     );
     db.prepare(
@@ -620,26 +1110,50 @@ export async function seedInitialData(getEnv?: () => AppEnv): Promise<void> {
   }
 }
 
-export function processScheduledAndSnoozed(): { delivered: number; unsnoozed: number } {
+export interface ScheduledGigDelivered {
+  id: string;
+  owner_email: string;
+  title: string;
+  cat: string;
+  emp: string;
+  loc: string;
+  country: string;
+  county: string;
+  town: string;
+  estate: string;
+  pay: number;
+  work_date: string;
+  desc: string;
+  skills: string;
+  spam_routed: number;
+}
+
+export function processScheduledAndSnoozed(): {
+  delivered: number;
+  unsnoozed: number;
+  deliveredGigs: ScheduledGigDelivered[];
+  unsnoozedItems: { user_email: string; gig_id: string }[];
+} {
   const now = Date.now();
   const dueScheduled = db
     .prepare(
-      `SELECT id, owner_email, title FROM gigs
+      `SELECT id, owner_email, title, cat, emp, loc, country, county, town, estate, pay, work_date, desc, skills, spam_routed
+       FROM gigs
        WHERE publish_status = 'scheduled' AND scheduled_at > 0 AND scheduled_at <= ?`
     )
-    .all(now) as { id: string; owner_email: string; title: string }[];
+    .all(now) as unknown as ScheduledGigDelivered[];
 
   if (dueScheduled.length > 0) {
     runTransaction(() => {
       const upd = db.prepare(
-        `UPDATE gigs SET publish_status = 'published', scheduled_at = 0 WHERE id = ?`
+        `UPDATE gigs SET publish_status = 'published', scheduled_at = 0, updated_at = ? WHERE id = ?`
       );
       const notify = db.prepare(
         `INSERT INTO notifications (to_email, category, subject, gig_id, sender_email, text, is_read, created_at)
          VALUES (?, 'status_change', ?, ?, 'alerts@gigmails.com', ?, 0, ?)`
       );
       for (const g of dueScheduled) {
-        upd.run(g.id);
+        upd.run(now, g.id);
         notify.run(
           g.owner_email,
           `Scheduled Gig Delivered: ${g.title}`,
@@ -647,23 +1161,52 @@ export function processScheduledAndSnoozed(): { delivered: number; unsnoozed: nu
           `Scheduled gig "${g.title}" has been sent to gigmails@gigmails.com Inbox.`,
           now
         );
+        invalidateUnreadCountCache(g.owner_email);
       }
     });
   }
 
-  const unsnoozedRows = db
+  const unsnoozedItems = db
     .prepare(
       `UPDATE user_gig_flags
        SET snoozed_until = 0, is_read = 0
        WHERE snoozed_until > 0 AND snoozed_until <= ?
-       RETURNING 1`
+       RETURNING user_email, gig_id`
     )
-    .all(now);
+    .all(now) as { user_email: string; gig_id: string }[];
 
   return {
     delivered: dueScheduled.length,
-    unsnoozed: unsnoozedRows.length,
+    unsnoozed: unsnoozedItems.length,
+    deliveredGigs: dueScheduled,
+    unsnoozedItems,
   };
+}
+
+export function getNextAlarmTimestamp(): number | null {
+  const hasJobs = db.prepare("SELECT 1 as ok FROM notification_jobs LIMIT 1").get();
+  if (hasJobs) {
+    return Date.now() + 50;
+  }
+  const schedRow = db
+    .prepare(
+      `SELECT MIN(scheduled_at) as next_ts FROM gigs
+       WHERE publish_status = 'scheduled' AND scheduled_at > 0`
+    )
+    .get() as { next_ts: number | null } | undefined;
+  const snoozeRow = db
+    .prepare(
+      `SELECT MIN(snoozed_until) as next_ts FROM user_gig_flags
+       WHERE snoozed_until > 0`
+    )
+    .get() as { next_ts: number | null } | undefined;
+
+  const candidates = [schedRow?.next_ts, snoozeRow?.next_ts].filter(
+    (v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0
+  );
+  if (candidates.length === 0) return null;
+  const earliest = Math.min(...candidates);
+  return Math.max(Date.now() + 250, earliest);
 }
 
 export interface PurgeSummary {
@@ -671,9 +1214,11 @@ export interface PurgeSummary {
   purgedSpam: number;
   purgedDrafts: number;
   purgedMessages: number;
+  purgedApps: number;
   purgedTrashFlags: number;
   purgedNotifications: number;
   purgedSessions: number;
+  purgedGigIds?: string[];
   cutoffDate: string;
   ranAt: number;
 }
@@ -683,8 +1228,10 @@ let lastPurgeAt = 0;
 /**
  * Global storage enforcement for Cloudflare Free Tier (DO SQLite / Node SQLite):
  * 1. Globally removes Spam messages within 3 hours.
- * 2. Hard-deletes Inbox, Outbox, Drafts, Trash, Messages, Applications, and Notifications after 45 days.
- * 3. Vacuums SQLite on Node when records are deleted to reclaim disk space (skipped on DO SQLite).
+ * 2. Hard-deletes Inbox, Outbox, Drafts, Trash, Messages, Applications, Flags, and Notifications 30 days after creation.
+ * 3. Keeps sample seed listings refreshed when older than 30 days so demo browse data does not permanently vanish.
+ * 4. Cleans expired sessions, ws_tickets, rate_limits, apply_boosts, login_attempts, and expired IP blocks.
+ * 5. Vacuums SQLite on Node when records are deleted to reclaim disk space (skipped on DO SQLite).
  */
 export function purgeExpiredGigs(force = false): PurgeSummary {
   const now = Date.now();
@@ -695,9 +1242,11 @@ export function purgeExpiredGigs(force = false): PurgeSummary {
       purgedSpam: 0,
       purgedDrafts: 0,
       purgedMessages: 0,
+      purgedApps: 0,
       purgedTrashFlags: 0,
       purgedNotifications: 0,
       purgedSessions: 0,
+      purgedGigIds: [],
       cutoffDate,
       ranAt: lastPurgeAt,
     };
@@ -724,8 +1273,8 @@ export function purgeExpiredGigs(force = false): PurgeSummary {
     `DELETE FROM gig_translations WHERE gig_id IN (SELECT id FROM gigs WHERE ${spamGigWhere})`
   ).run(spamCutoffMs);
   const delSpamGigRows = db
-    .prepare(`DELETE FROM gigs WHERE ${spamGigWhere} RETURNING 1`)
-    .all(spamCutoffMs);
+    .prepare(`DELETE FROM gigs WHERE ${spamGigWhere} RETURNING id`)
+    .all(spamCutoffMs) as { id: string }[];
 
   const delSpamFlagRows = db
     .prepare(
@@ -736,26 +1285,34 @@ export function purgeExpiredGigs(force = false): PurgeSummary {
     .all(spamCutoffMs);
   const purgedSpam = delSpamGigRows.length + delSpamFlagRows.length;
 
-  // 2. 45-day cleanup across Inbox, Outbox, Drafts, Trash, Messages, Applications & Notifications
-  const expGigWhere = `created_at <= ? OR (is_sample = 0 AND work_date <= ?)`;
+  // 2. 30-day cleanup measured from creation across all user folders & tables
+  const expUserGigWhere = `is_sample = 0 AND created_at <= ?`;
   db.prepare(
-    `DELETE FROM user_gig_flags WHERE gig_id IN (SELECT id FROM gigs WHERE ${expGigWhere})`
-  ).run(cutoffMs, cutoffDate);
+    `DELETE FROM user_gig_flags WHERE gig_id IN (SELECT id FROM gigs WHERE ${expUserGigWhere})`
+  ).run(cutoffMs);
   db.prepare(
-    `DELETE FROM applications WHERE gig_id IN (SELECT id FROM gigs WHERE ${expGigWhere})`
-  ).run(cutoffMs, cutoffDate);
+    `DELETE FROM applications WHERE gig_id IN (SELECT id FROM gigs WHERE ${expUserGigWhere})`
+  ).run(cutoffMs);
   db.prepare(
-    `DELETE FROM messages WHERE gig_id IN (SELECT id FROM gigs WHERE ${expGigWhere})`
-  ).run(cutoffMs, cutoffDate);
+    `DELETE FROM messages WHERE gig_id IN (SELECT id FROM gigs WHERE ${expUserGigWhere})`
+  ).run(cutoffMs);
   db.prepare(
-    `DELETE FROM gig_translations WHERE gig_id IN (SELECT id FROM gigs WHERE ${expGigWhere})`
-  ).run(cutoffMs, cutoffDate);
+    `DELETE FROM gig_translations WHERE gig_id IN (SELECT id FROM gigs WHERE ${expUserGigWhere})`
+  ).run(cutoffMs);
   const delGigRows = db
-    .prepare(`DELETE FROM gigs WHERE ${expGigWhere} RETURNING 1`)
-    .all(cutoffMs, cutoffDate);
+    .prepare(`DELETE FROM gigs WHERE ${expUserGigWhere} RETURNING id`)
+    .all(cutoffMs) as { id: string }[];
+
+  // Refresh aged non-spam sample seed rows so sample data does not vanish after 30 days
+  const agedSamples = db
+    .prepare("SELECT COUNT(*) as c FROM gigs WHERE is_sample = 1 AND spam_routed = 0 AND created_at <= ?")
+    .get(cutoffMs) as { c: number } | undefined;
+  if (Number(agedSamples?.c || 0) > 0) {
+    upsertSampleGigs(now, "system@gigmails.com");
+  }
 
   const delDraftRows = db
-    .prepare(`DELETE FROM drafts WHERE updated_at <= ? RETURNING 1`)
+    .prepare(`DELETE FROM drafts WHERE COALESCE(NULLIF(created_at, 0), updated_at) <= ? RETURNING 1`)
     .all(cutoffMs);
 
   const delMessageRows = db
@@ -763,12 +1320,12 @@ export function purgeExpiredGigs(force = false): PurgeSummary {
     .all(cutoffMs);
 
   const delAppRows = db
-    .prepare(`DELETE FROM applications WHERE updated_at <= ? AND created_at <= ? RETURNING 1`)
-    .all(cutoffMs, cutoffMs);
+    .prepare(`DELETE FROM applications WHERE created_at <= ? RETURNING 1`)
+    .all(cutoffMs);
 
   const delTrashRows = db
     .prepare(
-      `DELETE FROM user_gig_flags WHERE in_trash = 1 AND trashed_at > 0 AND trashed_at <= ? RETURNING 1`
+      `DELETE FROM user_gig_flags WHERE in_trash > 0 AND trashed_at > 0 AND trashed_at <= ? RETURNING 1`
     )
     .all(trashCutoffMs);
 
@@ -776,9 +1333,26 @@ export function purgeExpiredGigs(force = false): PurgeSummary {
     .prepare(`DELETE FROM notifications WHERE created_at <= ? RETURNING 1`)
     .all(cutoffMs);
 
+  // Clean any orphaned child records left behind
+  db.prepare(`DELETE FROM user_gig_flags WHERE gig_id NOT IN (SELECT id FROM gigs)`).run();
+  db.prepare(`DELETE FROM applications WHERE gig_id NOT IN (SELECT id FROM gigs)`).run();
+  db.prepare(`DELETE FROM messages WHERE gig_id NOT IN (SELECT id FROM gigs)`).run();
+  db.prepare(`DELETE FROM gig_translations WHERE gig_id NOT IN (SELECT id FROM gigs)`).run();
+
   const delSessionRows = db
     .prepare(`DELETE FROM sessions WHERE expires_at <= ? RETURNING 1`)
     .all(now);
+
+  db.prepare(`DELETE FROM ws_tickets WHERE expires_at <= ?`).run(now);
+  db.prepare(`DELETE FROM rate_limits WHERE reset_at <= ?`).run(now);
+  db.prepare(`DELETE FROM apply_boosts WHERE expires_at <= ?`).run(now);
+  db.prepare(`DELETE FROM login_attempts WHERE locked_until <= ? AND updated_at <= ?`).run(
+    now,
+    now - 86400_000
+  );
+  db.prepare(
+    `DELETE FROM blocked_ips WHERE manual = 0 AND blocked_until > 0 AND blocked_until <= ?`
+  ).run(now - 7 * 86400_000);
 
   const purgedGigs = delGigRows.length;
   const purgedDrafts = delDraftRows.length;
@@ -787,6 +1361,10 @@ export function purgeExpiredGigs(force = false): PurgeSummary {
   const purgedTrashFlags = delTrashRows.length;
   const purgedNotifications = delNotifRows.length;
   const purgedSessions = delSessionRows.length;
+  const purgedGigIds = [
+    ...delSpamGigRows.map((r) => r.id),
+    ...delGigRows.map((r) => r.id),
+  ];
 
   const totalRemoved =
     purgedSpam +
@@ -798,6 +1376,12 @@ export function purgeExpiredGigs(force = false): PurgeSummary {
     purgedNotifications +
     purgedSessions;
 
+  if (totalRemoved > 0) {
+    if (purgedNotifications > 0) invalidateUnreadCountCache();
+    if (purgedGigIds.length > 0) invalidateRemovedGigIdsCache();
+    if (purgedSessions > 0) sessionCache.clear();
+  }
+
   if (totalRemoved > 0 && getActiveDb().supportsVacuum) {
     db.exec("VACUUM;");
   }
@@ -807,9 +1391,11 @@ export function purgeExpiredGigs(force = false): PurgeSummary {
     purgedSpam,
     purgedDrafts,
     purgedMessages,
+    purgedApps,
     purgedTrashFlags,
     purgedNotifications,
     purgedSessions,
+    purgedGigIds,
     cutoffDate,
     ranAt: now,
   };
@@ -817,11 +1403,11 @@ export function purgeExpiredGigs(force = false): PurgeSummary {
   db.prepare(
     `INSERT INTO system_settings (key, value) VALUES ('last_purge_stats', ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-  ).run(JSON.stringify(summary));
+  ).run(JSON.stringify({ ...summary, purgedGigIds: undefined }));
 
   if (totalRemoved > 0) {
     console.log(
-      `[GigMails Cleanup] Spam(3h): ${purgedSpam}, Gigs(45d): ${purgedGigs}, Drafts: ${purgedDrafts}, Msgs: ${purgedMessages}, Trash: ${purgedTrashFlags}`
+      `[GigMails Cleanup] Spam(3h): ${purgedSpam}, Gigs(30d): ${purgedGigs}, Drafts: ${purgedDrafts}, Msgs: ${purgedMessages}, Apps: ${purgedApps}, Trash: ${purgedTrashFlags}`
     );
   }
 
